@@ -13,12 +13,27 @@ const NAMES = {
   body_head: 'Head', eyes: 'Eyes', body_hands: 'Arms & hands', beanie: 'Beanie', helmet: 'Helmet', strap: 'Helmet strap',
   goggles: 'Goggles', goggles_strap: 'Goggle strap', lens: 'Goggle lens', hoodie: 'Hoodie', tshirt: 'T-shirt', shorts: 'Shorts',
   pants: 'Pants', gloves: 'Gloves', boots: 'Boots', left_ski: 'Left ski', right_ski: 'Right ski',
+  beaniteWithDreads: 'Beanie with dreads', shoes: 'Shoes', snowboard_boots: 'Snowboard boots', left_bindings: 'Left ski binding',
+  right_bindings: 'Right ski binding', left_pole: 'Left pole', right_pole: 'Right pole', snowboard: 'Snowboard',
+  left_snowboard_binding: 'Left snowboard binding', right_snowboard_binding: 'Right snowboard binding', snowskate: 'Snowskate', snowscoot: 'Snowscoot',
 };
+// every piece of gear the game has, in menu order (the ones a map's game data doesn't have are left out)
+const ALL_PARTS = ['body_head', 'eyes', 'body_hands', 'beanie', 'beaniteWithDreads', 'helmet', 'strap', 'goggles', 'goggles_strap', 'lens',
+  'hoodie', 'tshirt', 'shorts', 'pants', 'gloves', 'boots', 'shoes', 'snowboard_boots', 'left_ski', 'right_ski', 'left_bindings', 'right_bindings',
+  'left_pole', 'right_pole', 'snowboard', 'left_snowboard_binding', 'right_snowboard_binding', 'snowskate', 'snowscoot'];
+// the game's gear names -> the parts each one shows (they share one texture: a design for "goggles" covers the strap and lens too)
+const GEAR_PARTS = { skis: ['left_ski', 'right_ski'], poles: ['left_pole', 'right_pole'], bindings: ['left_bindings', 'right_bindings'],
+  snowboard_bindings: ['left_snowboard_binding', 'right_snowboard_binding'], goggles: ['goggles', 'goggles_strap', 'lens'], helmet: ['helmet', 'strap'],
+  body_head: ['body_head', 'eyes'] };
+const GEAR_OF_PART = {}; for (const [g, ps] of Object.entries(GEAR_PARTS)) for (const pid of ps) GEAR_OF_PART[pid] = g;
 const COLORS = {
   body_head: [0.85, 0.7, 0.6], eyes: [0.1, 0.1, 0.1], body_hands: [0.85, 0.7, 0.6], beanie: [0.35, 0.35, 0.38], helmet: [0.25, 0.25, 0.28],
   strap: [0.15, 0.15, 0.15], goggles: [0.15, 0.15, 0.17], goggles_strap: [0.3, 0.7, 0.3], lens: [0.2, 0.3, 0.45], hoodie: [0.35, 0.36, 0.4],
   tshirt: [0.2, 0.3, 0.7], shorts: [0.3, 0.3, 0.35], pants: [0.45, 0.45, 0.5], gloves: [0.15, 0.15, 0.15], boots: [0.2, 0.2, 0.22],
-  left_ski: [0.6, 0.6, 0.65], right_ski: [0.6, 0.6, 0.65],
+  left_ski: [0.6, 0.6, 0.65], right_ski: [0.6, 0.6, 0.65], beaniteWithDreads: [0.35, 0.35, 0.38], shoes: [0.3, 0.3, 0.32],
+  snowboard_boots: [0.2, 0.2, 0.22], left_bindings: [0.2, 0.2, 0.22], right_bindings: [0.2, 0.2, 0.22], left_pole: [0.5, 0.5, 0.55],
+  right_pole: [0.5, 0.5, 0.55], snowboard: [0.6, 0.6, 0.65], left_snowboard_binding: [0.2, 0.2, 0.22], right_snowboard_binding: [0.2, 0.2, 0.22],
+  snowskate: [0.5, 0.4, 0.3], snowscoot: [0.5, 0.5, 0.55],
 };
 const DEFAULT_VISIBLE = ['body_head', 'eyes', 'beanie', 'goggles', 'goggles_strap', 'lens', 'hoodie', 'gloves', 'pants', 'boots'];
 const BONES = [['back', 'Back'], ['head', 'Head'], ['left_hand', 'Left hand'], ['right_hand', 'Right hand'], ['hips', 'Hips']];
@@ -295,7 +310,7 @@ async function fillItem(it, A, r, looks) {
     try { const b = await C().buildAccGeo(A, C().accessoryHost(A), acc, api.getFile, r.parts || {}); Object.assign(it, meshFromGeo(b.geo, b.entries)); }
     catch (e) { it.mesh = null; it.error = e.message; return; }
   } else {
-    const id = it.pid, part = A && A.parts.find(p => p.id === id), look = looks[id];
+    const id = it.pid, part = A && A.parts.find(p => p.id === id), look = looks[id] || looks[GEAR_OF_PART[id]];
     let slot = r.parts[id];
     if (r.skis && Object.keys(r.skis).length && /^(left|right)_ski$/.test(id) && !isCustomSlot(slot) && !(slot && slot.mode === 'hide'))
       slot = Object.assign({}, slot || { mode: 'original' }, { params: Object.assign({}, slot && slot.params, { ski: r.skis }) });
@@ -329,10 +344,16 @@ async function getA() {
   try { const A = await api.ensureAnalysis(); analysisWarn = ''; ed.A = A; return A; }
   catch (e) { analysisWarn = 'The game hasn\'t loaded yet, so parts show plain colours and your added models are hidden. Wait for the Shredsauce page to load, then reopen this.'; return null; }
 }
+function shownParts(r) {
+  const vis = defaultVisible(r), tw = (r.editor && r.editor.tweak) || {};
+  for (const [pid, on] of Object.entries(tw)) { const i = vis.indexOf(pid); if (on && i < 0) vis.push(pid); if (!on && i >= 0) vis.splice(i, 1); }
+  return vis;
+}
 function defaultVisible(r) {
-  const GEAR = { skis: ['left_ski', 'right_ski'], body_head: ['body_head', 'eyes'] };   // outfit gear name -> parts
-  const worn = ed.look && ed.look.worn && [].concat(...ed.look.worn.map(g => GEAR[g] || [g])).filter(g => baseMeshes()[g]);
-  const vis = worn && worn.length ? [...new Set(['body_head', 'eyes', ...worn, 'goggles', 'goggles_strap', 'lens'])] : DEFAULT_VISIBLE.slice();
+  const have = id => baseMeshes()[id] || (ed.A && ed.A.parts.some(p => p.id === id));
+  let worn = ed.look && ed.look.worn && [].concat(...ed.look.worn.map(g => GEAR_PARTS[g] || [g])).filter(have);
+  if (worn && worn.length && !ed.look.worn.includes('gloves') && have('body_hands')) worn.push('body_hands');   // (no gloves: bare hands)
+  const vis = worn && worn.length ? [...new Set(['body_head', 'eyes', ...worn])] : DEFAULT_VISIBLE.slice();
   for (const [id, s] of Object.entries(r.parts || {})) if (s.mode !== 'hide' && !vis.includes(id)) vis.push(id);
   return vis;
 }
@@ -341,8 +362,10 @@ async function buildItems() {
   try {
     const r = await api.loadRecipe(), A = await getA(), looks = await loadLook();
     r.editor = r.editor || {};
-    if (!r.editor.manual || !Array.isArray(r.editor.visible)) r.editor.visible = defaultVisible(r);
-    const order = window.SSModRiderModels.order, items = [];
+    // what shows = the gear your rider wears in the game, plus any part you showed or hid yourself (eye buttons)
+    if (r.editor.manual) { delete r.editor.manual; r.editor.tweak = {}; }   // (old saved lists didn't follow your gear: start from your gear again)
+    r.editor.visible = shownParts(r);
+    const order = ALL_PARTS.filter(id => baseMeshes()[id] || (A && A.parts.some(p => p.id === id)) || window.SSModRiderModels.order.includes(id)), items = [];
     const extra = Object.keys(r.parts || {}).filter(id => !order.includes(id) && A && A.parts.some(p => p.id === id));
     for (const id of order.concat(extra)) {
       const it = { key: 'part:' + id, kind: 'part', pid: id, label: NAMES[id] || id.replace(/_/g, ' '), color: COLORS[id] || [0.6, 0.6, 0.65] };
@@ -386,7 +409,9 @@ function isVisible(it) {
 function setVisible(it, v) {
   if (it.kind === 'acc') ed.accVisible.set(it.index, v);
   else if (it.kind === 'filler') ed.accVisible.set('filler', v);
-  else { const e = api.recipe().editor, vis = e.visible, i = vis.indexOf(it.pid); if (v && i < 0) vis.push(it.pid); if (!v && i >= 0) vis.splice(i, 1); e.manual = true; scheduleSave();
+  else { const r = api.recipe(), e = r.editor, tw = e.tweak = e.tweak || {}, byGear = defaultVisible(r).includes(it.pid);
+    if (v === byGear) delete tw[it.pid]; else tw[it.pid] = v;   // (remembered as a change from the gear you wear)
+    e.visible = shownParts(r); scheduleSave();
   }
   renderOutliner(); draw();
 }
@@ -1370,7 +1395,7 @@ function replaceWhole(files) {
   if (!hasModel(files)) return notModel();
   run('Loading character…', async () => {
     pushUndo(); const pid = await api.setFullCharacter(files);
-    const r = api.recipe(); r.editor = r.editor || {}; r.editor.manual = false;
+    const r = api.recipe(); r.editor = r.editor || {}; r.editor.tweak = {};
     await buildItems(); select('part:' + pid);
     status('Character loaded. Check it here, then press "Apply & reload game".');
   });

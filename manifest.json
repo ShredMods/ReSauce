@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ReSauce",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Customize your Shredsauce rider: add and move 3D models, adjust or hide clothes, wear your own gear textures, and add weather.",
   "background": {
     "service_worker": "background.js"

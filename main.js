@@ -7,7 +7,7 @@
 (() => {
 'use strict';
 if (window.__reSauce) return; window.__reSauce = true;
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 const Core = () => window.SSModCore;
 const DATA_RE = /\/Build\/[^?#]*\.data(\.gz|\.br|\.unityweb)?([?#]|$)/i;
 const state = { dataUrl: null, A: null, recipe: null, models: new Map() };
@@ -210,7 +210,51 @@ async function rememberGear(id, blob) {
     saveLook();
   } catch (e) { console.warn('[ReSauce] remember outfit', e); }
 }
-async function getLook() { if (state.look === undefined) state.look = await db.get('look').catch(() => null); return state.look; }
+/* Signed out, the game dresses your rider from the gear saved in its own settings (not your account): read that, so
+   the editor shows the same gear. Settings files are per page; the newest one with a gear setup is the one in use. */
+async function localGear() {
+  try {
+    const idb = await new Promise((res, rej) => { const r = indexedDB.open('/idbfs'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    let best = null;
+    await new Promise(res => {
+      let c; try { c = idb.transaction('FILE_DATA', 'readonly').objectStore('FILE_DATA').openCursor(); } catch (e) { return res(); }
+      c.onsuccess = () => { const cur = c.result; if (!cur) return res(); const v = cur.value;
+        if (/\/PlayerPrefs$/.test(String(cur.key)) && v && v.contents && (!best || v.timestamp > best.t)) {
+          let t = ''; const b = v.contents; for (let i = 0; i < b.length; i++) t += String.fromCharCode(b[i]);
+          if (t.includes('GearConfig')) best = { t: v.timestamp, text: t, bytes: b };
+        }
+        cur.continue(); };
+      c.onerror = () => res();
+    });
+    idb.close(); if (!best) return null;
+    const json = key => { const i = best.text.indexOf(key); if (i < 0) return null; const j = best.text.indexOf('{', i); let d = 0, e = j;
+      for (; e < best.text.length; e++) { if (best.text[e] === '{') d++; else if (best.text[e] === '}' && !--d) break; }
+      try { return JSON.parse(best.text.slice(j, e + 1)); } catch (x) { return null; } };
+    let rig = null; const ri = best.text.indexOf('rigType');   // (an int: 2 = skier)
+    if (ri >= 0 && best.bytes[ri + 7] === 0xFE) rig = best.bytes[ri + 8] === 2 ? 'Skier' : 'Snowboarder';
+    const sk = json('GearConfigSkier'), sb = json('GearConfigSnowboarder'), cfg = (rig === 'Snowboarder' ? sb || sk : sk || sb);
+    if (!cfg || !Array.isArray(cfg.configs)) return null;
+    return { rig: cfg === sb ? 'Snowboarder' : 'Skier', configs: cfg.configs.filter(c => c && c.gear) };
+  } catch (e) { return null; }
+}
+async function learnLocalGear() {
+  if (state.lastPacks && state.lastPacks.length) return null;   // (the game loaded an outfit from your account: that one counts)
+  const lg = await localGear(); if (!lg) return null;
+  const worn = lg.configs.map(c => c.gear);
+  for (const c of lg.configs) if (c.id) { learnGear(c.id, c.gear); state.packOf.set(c.id, 'local'); }
+  state.packGears.set('local', worn);
+  return { worn, rig: lg.rig };
+}
+learnLocalGear().catch(() => {});   // early, so the textures the game downloads for that gear are recognised
+async function getLook() {
+  if (state.look === undefined) state.look = await db.get('look').catch(() => null);
+  const lg = await learnLocalGear().catch(() => null);
+  if (lg && !state.session) {
+    if (!state.look || state.look.pack !== 'local') state.look = { pack: 'local', worn: lg.worn, parts: {} }; else state.look.worn = lg.worn;
+    state.look.rig = lg.rig;
+  }
+  return state.look;
+}
 // which piece of gear is this texture? Waits for every outfit list that's still loading; if it's still unknown
 // (its outfit list may be on its way), waits a little longer, because the wrong layout scrambles that rider's textures.
 async function gearFor(id) {
