@@ -1,42 +1,51 @@
 # ReSauce
 
-A Chrome extension that customizes your skier in [Shredsauce](https://shredsauce.com/beta/).
+A Chrome extension that customizes your skier in [Shredsauce](https://shredsauce.com/).
 
-- **Add 3D models** to your skier (backpacks, hats, anything): drop in a `.glb`, `.gltf` or `.obj` and move, rotate and scale it in a 3D editor.
-- **Replace or hide** any part of the skier, or swap the whole character for your own model.
-- **Adjustable clothes**: hoodie sleeve length, hoodie length, pants length, a hood-up toggle with a fit slider, and a waist gap filler in any colour or matching your pants.
-- **Wardrobe**: wear your own textures (PNG images) on your gear.
-- **Ski shape**: length, tip/waist/tail width, rocker and camber, with presets (park, all-mountain, powder, carver).
-- **Weather**: falling snow, wind, fog and flat storm light, from light flurries to a full whiteout. Live while you ride (Alt+W toggles).
-- **Custom sky**: use your own 360° panorama image as the sky, with turn, brightness, colour and tint, and fog that matches it.
-- **Game screen switches**: hide or show the speed, settings button and chat while you play (Alt+H toggles all).
-- **Keybinds**: change every ReSauce hotkey in Settings, including screenshot without the game UI (Alt+P), next weather preset, and open ReSauce (Alt+M).
-- **Cheat hotkeys**: put any of the game's on/off cheats (low gravity, super spin, don't crash, GoPro camera…) on a key.
+- **3D models**: add a `.glb`, `.gltf` or `.obj` to your skier and move, rotate and scale it.
+- **Replace or hide** any part, or swap the whole skier.
+- **Clothes**: sleeve, hoodie and pants length, hood up, waist gap filler.
+- **Wardrobe**: use your own textures.
+- **Skis**: length, width, rocker and camber, with presets.
+- **Weather**: snow, wind, fog and flat light.
+- **Sky**: use your own 360° panorama.
+- **Game screen**: hide the speed, settings button and chat.
+- **Keybinds** for ReSauce and the game's cheats.
 
-Your changes only affect the game on **your** computer. Other players see the normal game.
-This is a fan-made mod, not made by or affiliated with Shredsauce. It doesn't include any game files: the skier is read from the game in your own browser.
+Only you see your changes. This is a fan-made mod, not affiliated with Shredsauce. It includes no game files.
+
+The Shredsauce beta runs on a newer engine, so skier, sky and game screen mods don't work there yet.
 
 ## Install (Chrome, Edge, Brave)
 
-1. Click the green **Code** button on this page → **Download ZIP**, and unzip it somewhere you'll keep it (e.g. your Documents folder).
-2. Open `chrome://extensions` and turn on **Developer mode** (top right).
-3. Click **Load unpacked** and pick the unzipped folder (the one with `manifest.json` in it).
-4. Open https://shredsauce.com/beta/ — a **ReSauce** button appears in the bottom-left corner.
+1. Click **Code** > **Download ZIP** and unzip it somewhere you'll keep it.
+2. Open `chrome://extensions` and turn on **Developer mode**.
+3. Click **Load unpacked** and pick the unzipped folder.
+4. Open https://shredsauce.com/ and click **ReSauce** in the bottom-left corner.
 
-Chrome may remind you about developer-mode extensions when it starts; that's normal for extensions installed this way.
+## Update
 
-## Updating
+- **Windows:** run `Update ReSauce.bat`, wait a minute, then reload Shredsauce.
+- **Mac / other:** download the ZIP again, copy it over your ReSauce folder, then reload the extension in `chrome://extensions`.
 
-When a new version is out, the game page shows **"ReSauce update available"**.
+Your mods and settings are kept.
 
-- **Windows:** double-click **`Update ReSauce.bat`** in the ReSauce folder. Chrome picks up the new version within a minute; then reload the Shredsauce page.
-- **Mac / other:** download the ZIP again and copy its files over your ReSauce folder, then press the reload ↻ button on the extension in `chrome://extensions`.
+## Use
 
-Your saved changes, designs and settings are kept when you update (they're stored in Chrome, not in these files).
+Click **ReSauce** (or Alt+M), make your changes, then click **Apply & reload game**.
 
-## Using it
+| Key | Action |
+| --- | --- |
+| `G` / `R` / `S` | Move / rotate / scale |
+| `X` / `Y` / `Z` | Lock to one axis |
+| `F` | Focus |
+| `H` | Hide in view |
+| `Ctrl+Z` | Undo |
+| `Alt+M` | Open ReSauce |
+| `Alt+W` | Weather on / off |
+| `Alt+H` | Game screen on / off |
+| `Alt+P` | Screenshot |
 
-Open Shredsauce, click **ReSauce** (or press Alt+M), change things in the editor, then press **Apply & reload game**.
-Click any part of the skier to move, replace or hide it. Shortcuts: `G` move · `R` rotate · `S` scale · `X`/`Y`/`Z` one axis · `F` focus · `Ctrl+Z` undo.
+Share a setup with **Settings** > **Export mods** and **Import mods**.
 
-To share a setup with a friend: **Settings → Export my mods**, and they use **Import mods…**.
+Icons: [Lucide](https://lucide.dev) (ISC).

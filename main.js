@@ -12,6 +12,11 @@ const Core = () => window.SSModCore;
 const DATA_RE = /\/Build\/[^?#]*\.data(\.gz|\.br|\.unityweb)?([?#]|$)/i;
 const state = { dataUrl: null, A: null, recipe: null, models: new Map() };
 
+const icon = (name, size) => window.SSModIcon(name, size);
+const gunzip = u8 => new Response(new Blob([u8]).stream().pipeThrough(new DecompressionStream('gzip')));
+const b64 = buf => { let s = ''; const u = new Uint8Array(buf); for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); };
+const unb64 = s => { const b = atob(s), u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; };
+
 /* ------------------------------------------------------------------ storage */
 const db = (() => {
   let p;
@@ -59,7 +64,7 @@ async function gatherFiles(src) {
 async function storeModelFiles(files) {
   const C = Core();
   const models = files.filter(f => C.MODEL_EXT.test(f.name));
-  if (!models.length) throw new Error('No model found. Include a .glb, .gltf or .obj file (textures alongside are fine).');
+  if (!models.length) throw new Error('No model found. Use a .glb, .gltf or .obj file.');
   const main = models.find(f => /\.glb$/i.test(f.name)) || models.find(f => /\.gltf$/i.test(f.name)) || models[0];
   let companions = files.filter(f => f !== main && (/\.(bin|mtl)$/i.test(f.name) || C.IMAGE_EXT.test(f.name)) && f.size < 64 * 1024 * 1024);
   // the game only uses color textures: drop normal/gloss/specular/etc. maps when a color one is present
@@ -70,10 +75,7 @@ async function storeModelFiles(files) {
   return { model, extras, name: main.name, count: companions.length };
 }
 
-state.session = null;
-function getFileAny(id) {
-  return db.get('file:' + id);
-}
+const getFileAny = id => db.get('file:' + id);
 /* ------------------------------------------------------------------ the override */
 const origFetch = window.fetch.bind(window);
 // a dropped connection ("Failed to fetch") gets two more tries before we give up
@@ -84,40 +86,46 @@ async function fetchOriginalBytes(url) {
   const r = await fetchRetry(url, { credentials: 'same-origin' });
   if (!r.ok) throw new Error('HTTP ' + r.status + ' fetching game data');
   let u8 = new Uint8Array(await r.arrayBuffer());
-  if (u8[0] === 0x1f && u8[1] === 0x8b) u8 = new Uint8Array(await new Response(new Blob([u8]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+  if (u8[0] === 0x1f && u8[1] === 0x8b) u8 = new Uint8Array(await gunzip(u8).arrayBuffer());
   return u8;
 }
 const hasMods = r => r && r.enabled && (Object.keys(r.parts || {}).length || (r.accessories || []).length || r.filler || r.hud || (r.sky && r.sky.source === 'image' && r.sky.image) || (r.skis && Object.keys(r.skis).length));
+// What a finished build depends on. Apply and the next page load must use the same key, or the game gets built twice.
+function buildKey(url, recipe) {
+  const pants = recipe.filler && recipe.filler.match === 'pants' && recipe.wear && recipe.wear.pants;
+  return (pants ? '|fpw' + pants : '') + url + '|' + recipe.rev + '|' + VERSION;
+}
+async function buildMods(url, recipe) {
+  const res = await Core().applyRecipe(await fetchOriginalBytes(url), recipe, getFileAny);
+  console.log('[ReSauce]\n' + res.report.join('\n'));
+  return { key: buildKey(url, recipe), bytes: res.bytes, plans: res.plans || {} };
+}
 async function serveData(url, input, init) {
   const abs = new URL(url, location.href).href; state.dataUrl = abs;
-  const recipe = await db.get('recipe').catch(() => null);
-  if (!hasMods(recipe)) return origFetch(input, init);
+  const recipe = await db.get('recipe').catch(() => null), modded = hasMods(recipe);
+  await loader.show(modded ? 'Loading your mods' : 'Loading game'); loader.hideWhenGameStarts();
+  if (!modded) return origFetch(input, init);
   try {
-    toast('Applying ReSauce…', 'info', 0);
-    const fp = recipe.filler && recipe.filler.match === 'pants' && recipe.wear && recipe.wear.pants ? '|fpw' + recipe.wear.pants : '';
-    const key = fp + abs + '|' + recipe.rev + '|' + VERSION + (recipe.hud ? '|hud' + (recipe.hud.settings === false ? 's' : '') + (recipe.hud.chat === false ? 'c' : '') : ''); const cached = await db.get('built').catch(() => null);
-    let bytes;
-    state.hudLive = true;   // every build has the handles for the live game-screen switches
-    if (cached && cached.key === key) { bytes = cached.bytes; state.plans = cached.plans || {}; }
-    else {
-      const orig = await fetchOriginalBytes(abs);
-      const res = await Core().applyRecipe(orig, recipe, getFileAny, m => toast(m, 'info', 0));
-      console.log('[ReSauce]\n' + res.report.join('\n'));
-      bytes = res.bytes; state.plans = res.plans || {};
-      db.put('built', { key, bytes, plans: state.plans }).catch(e => console.warn('[ReSauce] cache', e));
+    let built = await db.get('built').catch(() => null);
+    if (!built || built.key !== buildKey(abs, recipe)) {
+      built = await buildMods(abs, recipe);
+      db.put('built', built).catch(e => console.warn('[ReSauce] cache', e));
     }
-    toast('ReSauce applied ✓', 'ok', 3500);
-    return new Response(bytes, { status: 200, headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(bytes.byteLength) } });
+    state.plans = built.plans || {};
+    state.hudLive = true;   // every build has the handles for the live game-screen switches
+    toast('Mods applied', 'ok', 3500);
+    await loader.show('Starting game');
+    return new Response(built.bytes, { status: 200, headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(built.bytes.byteLength) } });
   } catch (e) {
     console.error('[ReSauce]', e);
-    toast('Mods failed: ' + (e.message === 'Failed to fetch' ? 'the connection dropped, refresh the page to try again' : e.message) + ' — loading the normal game', 'err', 9000);
+    toast(e.message === 'Failed to fetch' ? 'Connection dropped. Refresh to load your mods.' : 'Mods failed: ' + e.message + '. Loading the normal game.', 'err', 9000);
     return origFetch(input, init);
   }
 }
 /* --- gear textures (signed-in outfits and preset outfits): the game downloads a texture per part and puts it on that part.
        For modded parts we merge it into the mod's texture layout so custom models/accessories keep their look. --- */
 const GEAR_INFO_RE = /\/gearPacks\/getGearPackInfo\.php/i, GEAR_IMG_RE = /^https?:\/\/images\.shredsauce\.com\/gear\/([A-Za-z0-9_-]+)\.png/i;
-state.packPending = new Set(); state.gearOf = new Map(); state.packOf = new Map(); state.packGears = new Map(); state.gearDone = new Map(); state.packParse = Promise.resolve();
+state.packPending = new Set(); state.gearOf = new Map(); state.packOf = new Map(); state.packGears = new Map(); state.gearDone = new Map();
 /* Which piece of gear each texture belongs to. Learned from every outfit list the game loads (from the website or
    sent between players in multiplayer), and remembered between visits, because an unknown texture can't be put in
    the right place on a modded part and scrambles that rider's look. */
@@ -143,8 +151,7 @@ async function learnFromText(t, depth = 0) {
   }
   if (depth < 2 && t.indexOf('H4sI') >= 0) for (const m of t.matchAll(/H4sI[A-Za-z0-9+/=]{20,}/g)) {
     try {
-      const b = atob(m[0]), u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i);
-      n += await learnFromText(await new Response(new Blob([u]).stream().pipeThrough(new DecompressionStream('gzip'))).text(), depth + 1);
+      n += await learnFromText(await gunzip(unb64(m[0])).text(), depth + 1);
     } catch (e) { /* not ours */ }
   }
   return n;
@@ -170,10 +177,7 @@ async function learnFromText(t, depth = 0) {
 })();
 async function decodePackInfo(text) {
   let t = text.trim();
-  if (/^H4sI/.test(t)) {
-    const b = atob(t), u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i);
-    t = await new Response(new Blob([u]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
-  }
+  if (/^H4sI/.test(t)) t = await gunzip(unb64(t)).text();
   const packs = [].concat(JSON.parse(t)).filter(Boolean); state.lastPacks = packs;
   if (ownPage() && !state.ownGearPack && packs[0] && packs[0].Name !== undefined) state.ownGearPack = packs[0];
   for (const p of packs) {
@@ -249,7 +253,7 @@ learnLocalGear().catch(() => {});   // early, so the textures the game downloads
 async function getLook() {
   if (state.look === undefined) state.look = await db.get('look').catch(() => null);
   const lg = await learnLocalGear().catch(() => null);
-  if (lg && !state.session) {
+  if (lg) {
     if (!state.look || state.look.pack !== 'local') state.look = { pack: 'local', worn: lg.worn, parts: {} }; else state.look.worn = lg.worn;
     state.look.rig = lg.rig;
   }
@@ -340,8 +344,8 @@ window.addEventListener('message', e => {
   if (seen === r.latest) return; state.remoteShown = true;
   const b = document.createElement('div');
   b.style.cssText = 'position:fixed;left:16px;bottom:64px;z-index:2147483646;background:#1b1e23;color:#e9e9ea;border:1px solid #3a3f47;border-radius:10px;padding:10px 12px;font:13px system-ui,sans-serif;max-width:320px;box-shadow:0 6px 24px #0008';
-  b.innerHTML = '<b>ReSauce update available</b> (<span></span>)<div style="margin:6px 0 8px;color:#b9bec7">Double-click <b>Update ReSauce.bat</b> in your ReSauce folder, then reload this page. Or download it from GitHub.</div><a target="_blank" rel="noopener" style="color:#8fb0ff;margin-right:12px">Open GitHub ↗</a><a href="#" style="color:#b9bec7">Not now</a>';
-  b.querySelector('span').textContent = 'v' + r.current + ' → v' + r.latest;
+  b.innerHTML = '<b>ReSauce update available</b> (<span></span>)<div style="margin:6px 0 8px;color:#b9bec7">Run <b>Update ReSauce.bat</b> and reload, or download it from GitHub.</div><div style="display:flex;gap:12px"><a target="_blank" rel="noopener" style="display:flex;align-items:center;gap:5px;color:#8fb0ff">Open GitHub' + icon('external', 14) + '</a><a href="#" style="color:#b9bec7">Not now</a></div>';
+  b.querySelector('span').textContent = 'v' + r.current + ' to v' + r.latest;
   const [gh, no] = b.querySelectorAll('a'); gh.href = 'https://github.com/' + r.repo;
   no.onclick = ev => { ev.preventDefault(); try { localStorage.setItem('resauce-update-seen', r.latest); } catch (x) { /* ignore */ } b.remove(); };
   (document.body || document.documentElement).appendChild(b);
@@ -365,13 +369,13 @@ setInterval(() => { const r = state.recipe; if (r && r.hud && Object.values(r.hu
 window.addEventListener('ssm-hud', () => applyHud(state.recipe, true));
 // Alt+H: hide or show the whole game screen (speed, gear, chat) at once
 window.addEventListener('keydown', async e => {
-  if (!(window.SSModKeys ? SSModKeys.is(e, 'hud') : e.altKey && e.code === 'KeyH') || e.repeat) return;
+  if (!window.SSModKeys.is(e, 'hud') || e.repeat) return;
   const t = e.composedPath()[0]; if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return;
   e.preventDefault(); e.stopImmediatePropagation(); await loadRecipe(); const r = state.recipe;
   const keys = ['speed', 'settings', 'chat'], anyShown = keys.some(k => !(r.hud && r.hud[k] === false));
   r.hud = Object.assign({}, r.hud); for (const k of keys) { if (anyShown) r.hud[k] = false; else delete r.hud[k]; }
   r.enabled = true; await saveRecipe(); applyHud(r, true); window.dispatchEvent(new CustomEvent('ssm-hud-changed'));
-  toast(!state.hudLive ? 'Saved. Reload the game once to switch the game screen live.' : anyShown ? 'Game screen hidden (' + (window.SSModKeys ? SSModKeys.label('hud') : 'Alt+H') + ' to show)' : 'Game screen shown', 'info', 2500);
+  toast(!state.hudLive ? 'Saved. Reload the game to see it.' : anyShown ? 'Game screen hidden (' + window.SSModKeys.label('hud') + ' to show)' : 'Game screen shown', 'info', 2500);
 }, true);
 
 window.fetch = function (input, init) {
@@ -383,7 +387,6 @@ window.fetch = function (input, init) {
       // several riders' outfits can load at once (multiplayer): keep every pending one, not just the last
       const parse = p.then(r => r.clone().text()).then(decodePackInfo).catch(e => console.warn('[ReSauce] gear pack', e));
       state.packPending.add(parse); parse.finally(() => state.packPending.delete(parse));
-      state.packParse = parse;
       return p;
     }
     const m = url && GEAR_IMG_RE.exec(url);
@@ -404,22 +407,50 @@ const CSS = `
 .fab{position:fixed;left:16px;bottom:16px;z-index:2147483000;background:#111;color:#fff;border:1px solid #444;border-radius:999px;padding:10px 16px;font-size:14px;font-weight:600;cursor:pointer;box-shadow:0 4px 18px rgba(0,0,0,.4)}
 .fab:hover{background:#222}
 .hidden{display:none!important}
-.toast{position:fixed;left:50%;transform:translateX(-50%);bottom:22px;z-index:2147483005;background:#1d2433;color:#fff;border:1px solid #3d6bff;padding:10px 16px;border-radius:10px;font-size:13px;box-shadow:0 6px 24px rgba(0,0,0,.4)}
-.toast.ok{border-color:#3fbf6f}.toast.err{border-color:#ff5d5d}
+.ic{display:block;flex:none}
+.toast{display:flex;align-items:center;gap:8px;position:fixed;left:50%;transform:translateX(-50%);bottom:22px;z-index:2147483005;background:#1d2433;color:#fff;border:1px solid #3d6bff;padding:10px 16px;border-radius:10px;font-size:13px;box-shadow:0 6px 24px rgba(0,0,0,.4)}
+.toast.ok{border-color:#3fbf6f}.toast.ok .ic{color:#3fbf6f}.toast.err{border-color:#ff5d5d}.toast.err .ic{color:#ff8a8a}
+.load{position:fixed;inset:0;z-index:2147483006;display:flex;align-items:center;justify-content:center;pointer-events:none}
+.load:not(.dim){padding-top:28vh}   /* below the game's own loading bar */
+.load.dim{background:rgba(0,0,0,.55);pointer-events:auto}
+.load .box{width:260px;background:#15171b;color:#e9e9ea;border:1px solid #2c2f36;border-radius:14px;padding:16px 18px;box-shadow:0 16px 50px rgba(0,0,0,.5)}
+.load .top{display:flex;align-items:center;gap:10px;font-size:14px;font-weight:600}
+.load .bar{margin-top:14px;height:4px;border-radius:4px;background:#2a2e35;overflow:hidden}
+.load .bar i{display:block;width:40%;height:100%;border-radius:4px;background:#3d6bff;animation:slide 1.3s ease-in-out infinite;will-change:transform}
+.spin{display:block;flex:none;animation:spin .8s linear infinite;will-change:transform}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes slide{from{transform:translateX(-100%)}to{transform:translateX(250%)}}
+@media (prefers-reduced-motion:reduce){.spin{animation-duration:3s}.load .bar i{animation-duration:4s}}
 `;
 let root;
 function toast(msg, kind = 'info', ms = 3000) {
   if (!root) { console.log('[ReSauce]', msg); return; }
   let t = root.querySelector('.toast'); if (!t) { t = document.createElement('div'); root.appendChild(t); }
-  t.className = 'toast ' + kind; t.textContent = msg; clearTimeout(t._h);
+  t.className = 'toast ' + kind; t.innerHTML = (kind === 'ok' ? icon('check') : kind === 'err' ? icon('warning') : '') + '<span></span>'; t.lastChild.textContent = msg; clearTimeout(t._h);
   if (ms) t._h = setTimeout(() => t.remove(), ms);
 }
+// Building mods blocks the page for seconds, so the loader only animates transforms (those keep moving while the page is
+// busy), and show() waits until the browser has really drawn it. dim: cover the page too.
+const loader = {
+  async show(text, dim = false) {
+    loader.want = [text, dim]; if (!root) return;   // (level pages can start loading before the page UI exists: buildUI shows it then)
+    let l = root.querySelector('.load');
+    if (!l) { l = document.createElement('div'); l.setAttribute('role', 'status'); l.innerHTML = '<div class="box"><div class="top"><span class="spin">' + icon('loader', 18) + '</span><span class="msg"></span></div><div class="bar"><i></i></div></div>'; root.appendChild(l); }
+    l.className = 'load' + (dim ? ' dim' : ''); l.querySelector('.msg').textContent = text;
+    await new Promise(r => { requestAnimationFrame(() => requestAnimationFrame(r)); setTimeout(r, 100); });   // (the timeout is for background tabs, which don't draw)
+  },
+  hide() { loader.want = null; clearInterval(loader.timer); const l = root && root.querySelector('.load'); if (l) l.remove(); },
+  hideWhenGameStarts() {
+    const giveUp = Date.now() + 90000; clearInterval(loader.timer);
+    loader.timer = setInterval(() => { if (window.unityInstance || Date.now() > giveUp) loader.hide(); }, 200);
+  },
+};
 function buildUI() {
   const host = document.createElement('div'); host.id = 'resauce';
   document.documentElement.appendChild(host);
   root = host.attachShadow({ mode: 'open' });
   root.innerHTML = `<style>${CSS}</style><div class="fab" id="fab">ReSauce</div>`;
-  root.querySelector('#fab').onclick = () => { if (window.SSModUI.openEditor) window.SSModUI.openEditor(); else toast('Still loading — try again in a second.'); };
+  root.querySelector('#fab').onclick = () => { if (window.SSModUI.openEditor) window.SSModUI.openEditor(); else toast('Still loading. Try again in a second.'); };
   // keep the game from grabbing keys while typing in the menu
   root.addEventListener('keydown', e => e.stopPropagation(), true);
   // fullscreen only draws the element that went fullscreen (the game's box, see weather.js), so the button and the
@@ -431,6 +462,7 @@ function buildUI() {
   };
   document.addEventListener('fullscreenchange', () => setTimeout(place, 0)); document.addEventListener('webkitfullscreenchange', () => setTimeout(place, 0));
   place();
+  if (loader.want) loader.show(...loader.want);
 }
 
 /* ------------------------------------------------------------------ actions (used by the menu) */
@@ -440,11 +472,18 @@ function findDataUrl() {
   const e = performance.getEntriesByType('resource').map(r => r.name).find(n => DATA_RE.test(n));
   return e || null;
 }
+// (the wind sound asks for this while the page is still loading, before the game's address is known)
+async function dataBytes() {
+  for (let n = 0; n < 120 && !findDataUrl(); n++) await new Promise(r => setTimeout(r, 500));
+  const url = findDataUrl(); if (!url) throw new Error('Game not loaded yet');
+  return fetchOriginalBytes(url);
+}
 async function ensureAnalysis() {
   if (state.A) return state.A;
-  const url = findDataUrl(); if (!url) throw new Error('Could not find the game data yet. Open shredsauce.com/beta and try again.');
-  state.A = Core().analyze(await fetchOriginalBytes(url));
-  return state.A;
+  const url = findDataUrl(); if (!url) throw new Error('Game not loaded yet. Try again in a moment.');
+  const A = Core().analyze(await fetchOriginalBytes(url));
+  if (!A.parts.length) throw Object.assign(new Error('This version of the game isn\'t supported yet. Use shredsauce.com instead of the beta.'), { unsupported: true });
+  return (state.A = A);
 }
 function bodyPart(A) {
   const rp = Core().riderParts(A);
@@ -453,7 +492,7 @@ function bodyPart(A) {
 async function getModel(main, extras = []) {
   const key = main + '|' + extras.join(',');
   if (state.models.has(key)) return state.models.get(key);
-  const f = await db.get('file:' + main); if (!f) throw new Error('Model file missing — please add it again');
+  const f = await db.get('file:' + main); if (!f) throw new Error('Model file missing. Add it again.');
   const ex = new Map(); for (const id of extras) { const e = await db.get('file:' + id); if (e) ex.set(e.name.toLowerCase(), e); }
   const m = await Core().loadModel(f.name, f.data, ex); state.models.set(key, m); return m;
 }
@@ -480,18 +519,15 @@ async function addAccessory(files, bone = 'back') {
   state.recipe.enabled = true; await saveRecipe();
   return state.recipe.accessories.length - 1;
 }
-async function applyAndReload(log = m => toast(m, 'info', 0)) {
-  await loadRecipe(); state.recipe.rev = (state.recipe.rev || 0) + 1; await saveRecipe(); await db.del('built');
-  if (hasMods(state.recipe)) {
-    const url = findDataUrl(); if (url) {
-      log('Building modded game data…');
-      const res = await Core().applyRecipe(await fetchOriginalBytes(url), state.recipe, getFileAny, m => log(m));
-      await db.put('built', { key: url + '|' + state.recipe.rev + '|' + VERSION, bytes: res.bytes, plans: res.plans || {} });
-      console.log('[ReSauce]\n' + res.report.join('\n'));
-    }
-  }
-  log('Done! Reloading — press Play to see your rider.');
-  setTimeout(() => location.reload(), 700);
+async function applyAndReload() {
+  await loader.show('Applying mods', true);
+  try {
+    await loadRecipe(); state.recipe.rev = (state.recipe.rev || 0) + 1; await saveRecipe(); await db.del('built');
+    const url = hasMods(state.recipe) && findDataUrl();
+    if (url) await db.put('built', await buildMods(url, state.recipe));
+    await loader.show('Reloading', true);
+    location.reload();
+  } catch (e) { loader.hide(); throw e; }
 }
 async function setEnabled(on) { await loadRecipe(); state.recipe.enabled = !!on; await saveRecipe(); }
 async function removeAll() { state.recipe = newRecipe(); await saveRecipe(); await db.del('built'); state.models.clear(); }
@@ -504,8 +540,6 @@ async function downloadTemplate() {
   const glb = await Core().buildTemplate(A, Core().riderParts(A).map(p => p.id));
   download(glb, 'shredsauce_rider_template.glb', 'model/gltf-binary');
 }
-const b64 = buf => { let s = ''; const u = new Uint8Array(buf); for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); };
-const unb64 = s => { const b = atob(s), u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u.buffer; };
 function usedFileIds(r) {
   const ids = new Set();
   for (const s of Object.values(r.parts || {})) { if (s.model) ids.add(s.model); if (s.texture) ids.add(s.texture); (s.extras || []).forEach(i => ids.add(i)); }
@@ -518,9 +552,9 @@ async function exportPack() {
   download(JSON.stringify({ format: 'resauce', version: 1, recipe: state.recipe, files }), 'resauce-mods.json', 'application/json');
 }
 async function importPack(file) {
-  const pack = JSON.parse(await file.text()); if (pack.format !== 'resauce' && pack.format !== 'shredsauce-rider-mod') throw new Error('That isn\'t a ReSauce mod file.');
+  const pack = JSON.parse(await file.text()); if (pack.format !== 'resauce' && pack.format !== 'shredsauce-rider-mod') throw new Error('Not a ReSauce mod file.');
   const r = pack.recipe || {}; delete r.physics; if (r.sky && r.sky.source !== 'image') delete r.sky; r.accessories = (r.accessories || []).filter(a => !a.builtin); for (const k of Object.keys(r.parts || {})) if (r.parts[k] && r.parts[k].mode === 'generated') delete r.parts[k];
-  for (const [id, f] of Object.entries(pack.files || {})) await db.put('file:' + id, { name: f.name, type: f.type, data: unb64(f.data) });
+  for (const [id, f] of Object.entries(pack.files || {})) await db.put('file:' + id, { name: f.name, type: f.type, data: unb64(f.data).buffer });
   state.recipe = Object.assign(newRecipe(), pack.recipe, { enabled: true }); state.models.clear(); await loadRecipe(); await saveRecipe();
 }
 
@@ -529,5 +563,5 @@ const boot = () => { if (!document.body) return setTimeout(boot, 50); buildUI();
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
 window.SSModUI = { state, db, toast,
   api: { version: VERSION, loadRecipe, saveRecipe, ensureAnalysis, applyAndReload, recipe: () => state.recipe, getFile: getFileAny,
-    storeFile, storeModelFiles, gatherFiles, setFullCharacter, setPartModel, addAccessory, setEnabled, removeAll, downloadTemplate, exportPack, importPack, getLook, dataBytes: async () => fetchOriginalBytes(findDataUrl()), applyHud: (r, f) => applyHud(r, f), hudLive: () => !!state.hudLive, getWardrobe, addDesign, removeDesign, wearDesign, toast } };
+    storeFile, storeModelFiles, gatherFiles, setFullCharacter, setPartModel, addAccessory, setEnabled, removeAll, downloadTemplate, exportPack, importPack, getLook, dataBytes, applyHud: (r, f) => applyHud(r, f), hudLive: () => !!state.hudLive, getWardrobe, addDesign, removeDesign, wearDesign, toast } };
 })();
