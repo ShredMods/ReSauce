@@ -259,10 +259,10 @@
   setInterval(() => { if (location.pathname !== lastPath) { lastPath = location.pathname; W.fog = null; W.spd = null; if (W.on) setTimeout(applyFog, 4000); } else if (W.on && inLevel() && !W.fog) applyFog(); }, 1500);
   // Alt+W: weather on/off
   window.addEventListener('keydown', async e => {
-    if (!(window.SSModKeys ? SSModKeys.is(e, 'weather') : e.altKey && e.code === 'KeyW') || e.repeat) return;
+    if (!window.SSModKeys.is(e, 'weather') || e.repeat) return;
     const t = e.composedPath()[0]; if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return;
     const api = window.SSModUI && window.SSModUI.api; if (!api) return; e.preventDefault(); e.stopImmediatePropagation();
-    const r = await api.loadRecipe(); if (!r.weather) r.weather = Object.assign({ preset: 'storm' }, PRESETS.storm);
+    const r = await api.loadRecipe(); if (!r.weather) r.weather = Object.assign({ preset: 'storm', on: false }, PRESETS.storm);
     r.weather.on = r.weather.on === false; r.enabled = true; await api.saveRecipe(); set(r.weather);
     window.SSModUI.toast(r.weather.on ? 'Weather on' : 'Weather off', 'info', 1800);
     window.dispatchEvent(new CustomEvent('ssm-weather-changed'));
