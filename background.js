@@ -7,10 +7,11 @@ async function readStamp() {
 }
 async function check(tabId) {
   const cur = await readStamp();
-  let { loadedStamp } = await chrome.storage.local.get('loadedStamp');
-  if (!loadedStamp || String(loadedStamp).startsWith('ERR')) { await chrome.storage.local.set({ loadedStamp: cur }); return { cur, loadedStamp: cur, reloading: false, note: 'initialised' }; }
-  if (cur && !cur.startsWith('ERR') && cur !== loadedStamp) {
-    await chrome.storage.local.set({ loadedStamp: cur, reloadTab: tabId === undefined ? null : tabId });
+  const { loadedStamp, triedStamp } = await chrome.storage.local.get(['loadedStamp', 'triedStamp']);
+  if (!loadedStamp) { await chrome.storage.local.set({ loadedStamp: cur }); return { cur, loadedStamp: cur, reloading: false, note: 'initialised' }; }
+  // (ERR: there was no version.txt when this started. The first real one counts as new, but only once: never a reload loop)
+  if (cur && !cur.startsWith('ERR') && cur !== loadedStamp && !(String(loadedStamp).startsWith('ERR') && triedStamp === cur)) {
+    await chrome.storage.local.set({ loadedStamp: cur, triedStamp: cur, reloadTab: tabId === undefined ? null : tabId });
     setTimeout(() => chrome.runtime.reload(), 50);
     return { cur, loadedStamp, reloading: true };
   }
@@ -20,7 +21,7 @@ async function afterLoad() {
   await chrome.storage.local.set({ loadedStamp: await readStamp() });
   const { reloadTab } = await chrome.storage.local.get('reloadTab');
   if (reloadTab !== undefined && reloadTab !== null) { await chrome.storage.local.remove('reloadTab'); try { await chrome.tabs.reload(reloadTab); } catch (e) { /* tab gone */ } }
-  chrome.alarms.create('resauce-update', { periodInMinutes: 0.5 });
+  chrome.alarms.create('resauce-update', { periodInMinutes: 1 });   // (every 30 seconds would keep Chrome from ever putting this script to sleep)
 }
 chrome.runtime.onInstalled.addListener(afterLoad);
 chrome.runtime.onStartup.addListener(afterLoad);
@@ -41,7 +42,7 @@ async function checkRemote(force) {
     if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return null;
     const { remote } = await chrome.storage.local.get('remote');
     if (!force && remote && remote.repo === repo && Date.now() - remote.checked < 3 * 3600e3) return remote;
-    const m = await (await fetch('https://raw.githubusercontent.com/' + repo + '/main/manifest.json?t=' + Date.now(), { cache: 'no-store' })).json();
+    const m = await (await fetch('https://raw.githubusercontent.com/' + repo + '/main/manifest.json?t=' + Date.now(), { cache: 'no-store' })).json(); if (!/^\d+(\.\d+){0,3}$/.test(m.version)) return null;
     const r = { repo, latest: m.version, current: chrome.runtime.getManifest().version, checked: Date.now() };
     r.update = newer(r.latest, r.current);
     await chrome.storage.local.set({ remote: r }); return r;

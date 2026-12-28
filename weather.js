@@ -6,6 +6,7 @@
    - sound: the game's own wind recording, looped and gusting with the snow. */
 (() => {
   'use strict';
+  if (window.__ssRiderMods) return;   // (ReSauce Pro is on too: main.js says so)
   const W = { cfg: null, on: false, fog: null, raf: 0, cv: null, flakes: [], t: 0, gust: 0, gustT: 0, speed: 0, spd: null, audio: null };
   const PRESETS = {
     flurries: { snow: 25, wind: 15, fog: 15, gloom: 15, sound: 20 },
@@ -60,9 +61,8 @@
 
   /* ---------------- fog (game memory) ---------------- */
   // the fog block in memory: color r,g,b,a | linear start | linear end | density
-  function findFog() {
-    const M = window.unityInstance.Module, H = M.HEAPF32; if (!H) return null;
-    for (let i = 4; i < H.length - 3; i++) {
+  function findFog(H, from, to) {
+    for (let i = from; i < to; i++) {
       const s = H[i]; if (s !== 150) continue;   // the game's fog starts at 150 m
       if (H[i + 1] <= s || H[i + 1] > 2000) continue;
       const a = H[i - 1], d = H[i + 2]; if (a !== 1 || !(d > 0 && d < 1)) continue;
@@ -71,47 +71,71 @@
     }
     return null;
   }
+  // go through the game's memory a few milliseconds at a time, so the picture never stops. test(numbers, from, to) says
+  // true to stop there. Gives back true once it's through, false if you left the map meanwhile
+  async function scan(test) {
+    const path = location.pathname; let at = 4;
+    while (inLevel() && location.pathname === path) {
+      const t = performance.now();
+      do { const H = window.unityInstance.Module.HEAPF32, to = Math.min(H.length - 5, at + 500000); if (at >= to || test(H, at, to)) return true; at = to; } while (performance.now() - t < 4);
+      await new Promise(r => setTimeout(r, 8));
+    }
+    return false;
+  }
+  const well = (id, text) => { if (window.ssmHealth) ssmHealth(id, text); };
+  // no fog to be found: one map can just be made without it, so it takes two of them (both properly loaded) before we say so
+  const riding = () => window.SSModGame ? SSModGame.ready : !!(W.spd && W.spd.path === location.pathname && W.spd.bases.length), fogless = new Set();
+  function noFog(path) { if (riding()) fogless.add(path); if (fogless.size > 1) well('fog', 'Fog doesn\'t work with this version of Shredsauce yet. Everything else still does.'); }
   function flickFog() { try { window.unityInstance.SendMessage('Cheater', 'OnToggleFog'); window.unityInstance.SendMessage('Cheater', 'OnToggleFog'); } catch (e) { /* not in a map */ } }
   function applyFog() {
     if (!inLevel()) return;
     const H = window.unityInstance.Module.HEAPF32, f = W.on ? val('fog') : 0;
     if (!W.fog || W.fog.path !== location.pathname || !fogOk(H)) {
-      if (f === 0 && !W.fog) return;   // nothing to undo
+      W.fog = null; if (f === 0 || W.looking) return;   // nothing to undo (the game made its fog anew)
       const now = Date.now(), fl = W.fogFail || { path: '', n: 0, t: 0 };
       if (fl.path === location.pathname && (fl.n >= 5 || now - fl.t < 10000)) return;   // don't keep scanning memory
-      const r = findFog(); if (!r) { W.fogFail = { path: location.pathname, n: (fl.path === location.pathname ? fl.n : 0) + 1, t: now }; return; }
-      W.fog = Object.assign(r, { path: location.pathname });
+      const path = location.pathname; let r = null; W.looking = true;
+      scan((h, a, b) => !!(r = findFog(h, a, b))).then(done => {
+        if (r && path === location.pathname) { W.fog = Object.assign(r, { path }); well('fog', null); }
+        else if (done) { W.fogFail = { path, n: (fl.path === path ? fl.n : 0) + 1, t: Date.now() }; if (W.fogFail.n >= 5) noFog(path); }
+      }).finally(() => { W.looking = false; if (W.fog) applyFog(); });
+      return;
     }
+    if (!W.fog.set) { if (f === 0) return; W.fog.orig = fogNow(H); }   // (not ours at the moment: what's there is the game's own)
     const o = W.fog.orig, i = W.fog.i;
     const end = f > 0 ? o[4] + (22 - o[4]) * Math.pow(f, 0.55) : o[4], start = f > 0 ? Math.max(0.5, end * (0.08 + 0.12 * (1 - f))) : o[3];
     const grey = [0.79, 0.81, 0.84], col = [0, 1, 2].map(k => o[k] + (grey[k] - o[k]) * Math.min(1, f * 1.4));
     H[i - 4] = col[0]; H[i - 3] = col[1]; H[i - 2] = col[2]; H[i] = start; H[i + 1] = end;
-    W.fog.set = [col[0], col[1], col[2], start, end];
+    W.fog.set = f > 0 ? [col[0], col[1], col[2], start, end] : null;   // (off: from here on it's the game's again)
     flickFog();
   }
   // still our values? (the game may rebuild its settings when the map or time of day changes)
-  const fogOk = H => W.fog && Math.abs(H[W.fog.i - 1] - 1) < 1e-6 && H[W.fog.i + 1] > H[W.fog.i];
+  const fogOk = H => { const i = W.fog && W.fog.i; return !!i && Math.abs(H[i - 1] - 1) < 1e-6 && H[i] >= 0 && H[i + 1] > H[i] && H[i + 1] <= 5000 && H[i + 2] > 0 && H[i + 2] < 1 && [H[i - 4], H[i - 3], H[i - 2]].every(c => c >= 0 && c <= 1); };
+  const fogNow = H => { const i = W.fog.i; return [H[i - 4], H[i - 3], H[i - 2], H[i], H[i + 1]]; };
   setInterval(() => {
     if (!inLevel() || !W.fog || !W.fog.set) return;
     const H = window.unityInstance.Module.HEAPF32;
     if (W.fog.path !== location.pathname) { W.fog = null; if (W.on) applyFog(); return; }
-    const s = W.fog.set, i = W.fog.i;
-    if (Math.abs(H[i] - s[3]) > 1e-3 || Math.abs(H[i + 1] - s[4]) > 1e-3 || Math.abs(H[i - 4] - s[0]) > 1e-3) applyFog();
+    const s = W.fog.set, now = fogNow(H), theirs = now.map((v, k) => Math.abs(v - s[k]) > 1e-3); if (!theirs.includes(true)) return;
+    if (fogOk(H)) W.fog.orig = W.fog.orig.map((o, k) => theirs[k] ? now[k] : o);   // the game chose new fog (night, a cheat): that's what switching off goes back to
+    applyFog();
   }, 2500);
 
   /* ---------------- rider speed (for snow rushing past) ---------------- */
   // the rider's Character keeps a few tuning values next to each other (5, -0.1, 300, 1.5, 0.2) and, further on,
   // its velocity and the speed (= the velocity's length). Find a float that is always the length of the three before it.
-  function findSpeed() {
-    const M = window.unityInstance.Module, H = M.HEAPF32, f = Math.fround, out = [];
-    for (let i = 0; i < H.length - 5; i++) if (H[i] === 5 && H[i + 1] === f(-0.1) && H[i + 2] === 300 && H[i + 3] === 1.5 && H[i + 4] === f(0.2)) out.push(i);
-    return out;
+  const isTuning = (H, i) => H[i] === 5 && H[i + 1] === Math.fround(-0.1) && H[i + 2] === 300 && H[i + 3] === 1.5 && H[i + 4] === Math.fround(0.2);
+  async function findSpeed(sp) {   // (the rider may not be there yet when a map starts: tried again a few times)
+    sp.looking = true; const out = [];
+    try { await scan((H, a, b) => { for (let i = a; i < b; i++) if (H[i] === 5 && isTuning(H, i)) out.push(i); return false; }); } finally { sp.bases = out; sp.n++; sp.next = Date.now() + 6000; sp.looking = false; }
   }
   function readSpeed() {
     if (!inLevel()) return 0;
     const H = window.unityInstance.Module.HEAPF32;
-    if (!W.spd || W.spd.path !== location.pathname) W.spd = { path: location.pathname, bases: findSpeed(), at: null, tries: 0 };
-    const sp = W.spd;
+    if (!W.spd || W.spd.path !== location.pathname) W.spd = { path: location.pathname, bases: [], at: null, tries: 0, n: 0, next: 0, looking: false };
+    const sp = W.spd; if (sp.looking) return 0;
+    if (sp.bases.length && !sp.bases.some(b => isTuning(H, b))) Object.assign(sp, { bases: [], at: null, tries: 0, n: 0, cand: null });   // (the map was loaded again)
+    if (!sp.bases.length) { if (sp.n < 6 && Date.now() > sp.next) findSpeed(sp); return 0; }
     if (sp.at === null && sp.tries < 400) {   // learn which float it is, once the rider is moving
       sp.tries++;
       for (const b of sp.bases) for (let j = b + 5; j < b + 220; j++) {
@@ -131,7 +155,7 @@
     g.fillStyle = gr; g.fillRect(0, 0, r * 2, r * 2); return c;
   }
   const FLAKE = sprite(16);
-  const canvasRect = c => { const r = c.getBoundingClientRect(); if (!c.style.transform) return r; const w = c.clientWidth, h = c.clientHeight, x = r.left + r.width / 2 - w / 2, y = r.top + r.height / 2 - h / 2; return { left: x, top: y, width: w, height: h, right: x + w, bottom: y + h }; };   // the game's box even while the replay tilt turns the picture
+  const canvasRect = c => { const r = c.getBoundingClientRect(); if (!c.style.transform) return r; const w = c.clientWidth, h = c.clientHeight, x = r.left + r.width / 2 - w / 2, y = r.top + r.height / 2 - h / 2; return { left: x, top: y, width: w, height: h, right: x + w, bottom: y + h }; };   // the game's box even if the picture is turned
   function gameCanvas() { return document.querySelector('#unity-canvas') || [...document.querySelectorAll('canvas')].filter(c => !c.dataset.ssm).sort((a, b) => b.width * b.height - a.width * a.height)[0]; }
   // fullscreen only shows the element that went fullscreen (the game puts its container there), so the snow layer
   // has to live inside it while fullscreen, and back on the page afterwards
@@ -152,7 +176,7 @@
   function advance(dt) { W.vts = (W.vts || performance.now()) + dt * 1000; draw(W.vts, dt); }
   function draw(ts, fixedDt) {
     const gc = gameCanvas(), c = ensureCanvas(), level = inLevel();
-    if (!gc || !level || !W.on) { c.style.display = 'none'; if (gc) gc.style.filter = ''; return; }
+    if (!gc || !level || !W.on) { c.style.display = 'none'; if (gc) gc.style.filter = ''; if (W.audio) W.audio.update(0); return; }
     const r = canvasRect(gc); if (r.width < 50) { c.style.display = 'none'; return; }
     c.style.display = ''; c.style.left = r.left + 'px'; c.style.top = r.top + 'px'; c.style.width = r.width + 'px'; c.style.height = r.height + 'px';
     const dpr = Math.min(1.25, window.devicePixelRatio || 1), w = Math.round(r.width * dpr), h = Math.round(r.height * dpr);
@@ -208,40 +232,33 @@
   }
 
   /* ---------------- wind sound ---------------- */
-  async function windClip() {
-    const api = window.SSModUI && window.SSModUI.api; if (!api || !api.dataBytes) return null;
-    const I = window.SSModCore._internals, TD = new TextDecoder();
-    const files = I.readWebData(await api.dataBytes()), b = I.readBundle(files.find(f => f.name === 'data.unity3d').data);
-    const res = {}; for (const f of files) res[f.name] = f.data;
-    for (const n of b.nodes) { let sf; try { sf = I.readSF(n.data, n.name); } catch (e) { continue; }
-      for (const o of sf.objs) { if (o.classId !== 83) continue;
-        const u = sf.u8.subarray(o.start, o.start + o.size), dv = new DataView(u.buffer, u.byteOffset, u.length), nl = dv.getInt32(0, true);
-        if (TD.decode(u.subarray(4, 4 + nl)) !== 'wind') continue;
-        for (let p = (4 + nl + 3) & ~3; p < u.length - 8; p += 4) { const l = dv.getInt32(p, true); if (l > 5 && l < 120 && p + 4 + l <= u.length) { const src = TD.decode(u.subarray(p + 4, p + 4 + l)); if (/\.resource$/.test(src)) {
-          const q = (p + 4 + l + 3) & ~3, off = Number(dv.getBigUint64(q, true)), size = Number(dv.getBigUint64(q + 8, true)), key = Object.keys(res).find(k => src.endsWith(k));
-          return key ? res[key].slice(off, off + size).buffer : null; } } } } }
-    return null;
+  async function windClip() {   // (unpacked in the background by core.js: it's the whole game file)
+    const api = window.SSModUI && window.SSModUI.api; if (!api || !api.dataBytes) throw new Error('not ready');
+    const u = await window.SSModCore.clip(await api.dataBytes(), 'wind'); return u && u.buffer;
   }
   async function startAudio() {
-    if (W.audio || W.audioLoading) return; W.audioLoading = true;
+    if (W.audio || W.audioLoading || W.noClip || !inLevel()) return; W.audioLoading = true;
     try {
-      const ac = new (window.AudioContext || window.webkitAudioContext)(), buf = await windClip(); if (!buf) return;
-      const data = await ac.decodeAudioData(buf), mk = (rate, offset) => { const s = ac.createBufferSource(); s.buffer = data; s.loop = true; s.playbackRate.value = rate; s.start(0, offset); return s; };
+      const buf = await windClip(); if (!buf) { W.noClip = true; well('wind', 'The wind sound doesn\'t work with this version of Shredsauce yet. Everything else still does.'); return; }   // (this version of the game has no such recording)
+      const ac = new (window.AudioContext || window.webkitAudioContext)();
+      const data = await ac.decodeAudioData(buf).catch(e => { ac.close(); W.noClip = true; throw e; }), mk = (rate, offset) => { const s = ac.createBufferSource(); s.buffer = data; s.loop = true; s.playbackRate.value = rate; s.start(0, offset); return s; };
       const lo = ac.createBiquadFilter(); lo.type = 'lowpass'; lo.frequency.value = 900;
       const gain = ac.createGain(); gain.gain.value = 0; lo.connect(gain).connect(ac.destination);
-      const a = mk(1, 0), b2 = mk(0.83, data.duration * 0.5); a.connect(lo); b2.connect(lo);   // two copies, offset and detuned: no obvious loop
+      const a = mk(1, 0), b2 = mk(0.83, data.duration * 0.5); a.connect(lo); b2.connect(lo); well('wind', null);   // two copies, offset and detuned: no obvious loop
       W.audio = { ac, update(windX) {
-        const v = W.on && inLevel() ? val('sound') : 0, g2 = v * (0.35 + 0.65 * Math.min(1.4, Math.abs(windX) + val('snow') * 0.3));
+        const v = W.on && inLevel() && !document.hidden ? val('sound') : 0; if (!v && !W.windOn) return; W.windOn = v > 0; const g2 = v * (0.35 + 0.65 * Math.min(1.4, Math.abs(windX) + val('snow') * 0.3));
         gain.gain.setTargetAtTime(g2 * 0.9, ac.currentTime, 0.4); lo.frequency.setTargetAtTime(500 + 2500 * Math.min(1, Math.abs(windX)), ac.currentTime, 0.6);
       } };
       const resume = () => { if (ac.state !== 'running') ac.resume(); };
+      document.addEventListener('visibilitychange', () => { if (document.hidden) W.audio.update(0); });   // (nothing is drawn in a hidden tab, so nothing else would turn it down)
       resume(); window.addEventListener('pointerdown', resume, true); window.addEventListener('keydown', resume, true);
-    } catch (e) { console.warn('[ReSauce] wind sound', e); }
+    } catch (e) { console.warn('[ReSauce] wind sound', e); W.audioFail = (W.audioFail || 0) + 1; }
     finally { W.audioLoading = false; }
   }
 
   /* ---------------- public ---------------- */
   function set(cfg) {
+    W.audioFail = 0; if (W.fogFail) W.fogFail.n = 0;   // (you changed something: worth looking for the fog again)
     W.cfg = cfg ? Object.assign({}, cfg) : null;
     W.on = !!(W.cfg && W.cfg.on !== false && ['snow', 'wind', 'fog', 'gloom', 'sound'].some(k => +W.cfg[k] > 0));
     applyFog();
@@ -252,16 +269,16 @@
   // start with the saved weather, and keep up with map changes
   const boot = async () => {
     const api = window.SSModUI && window.SSModUI.api; if (!api) return setTimeout(boot, 300);
-    try { const r = await api.loadRecipe(); set(r && r.weather); } catch (e) { /* ignore */ }
+    try { const r = await api.loadRecipe(); set(r && r.enabled !== false ? r.weather : null); } catch (e) { /* ignore */ }
   };
   boot();
-  let lastPath = location.pathname;
-  setInterval(() => { if (location.pathname !== lastPath) { lastPath = location.pathname; W.fog = null; W.spd = null; if (W.on) setTimeout(applyFog, 4000); } else if (W.on && inLevel() && !W.fog) applyFog(); }, 1500);
+  let lastPath = location.pathname, moved = 0;   // (a new map gets a few seconds to load: before that only the last map's old fog is there to find)
+  setInterval(() => { if (location.pathname !== lastPath) { lastPath = location.pathname; W.fog = null; W.spd = null; moved = Date.now(); } else if (W.on && inLevel() && !W.fog && Date.now() - moved > 4000) applyFog(); }, 1500);
+  setInterval(() => { if (W.on && val('sound') > 0 && (W.audioFail || 0) < 4) startAudio(); }, 3000);   // (weather that was on when the page opened: the game's sounds can only be read once it's running)
   // Alt+W: weather on/off
   window.addEventListener('keydown', async e => {
-    if (!(window.SSModKeys ? SSModKeys.is(e, 'weather') : e.altKey && e.code === 'KeyW') || e.repeat) return;
-    const t = e.composedPath()[0]; if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return;
-    const api = window.SSModUI && window.SSModUI.api; if (!api) return; e.preventDefault(); e.stopImmediatePropagation();
+    if (!(window.SSModKeys ? SSModKeys.is(e, 'weather') : e.altKey && e.code === 'KeyW') || window.SSModKeys && SSModKeys.typing(e)) return;
+    const api = window.SSModUI && window.SSModUI.api; if (!api) return; e.preventDefault(); e.stopImmediatePropagation(); if (e.repeat) return;
     const r = await api.loadRecipe(); if (!r.weather) r.weather = Object.assign({ preset: 'storm' }, PRESETS.storm);
     r.weather.on = r.weather.on === false; r.enabled = true; await api.saveRecipe(); set(r.weather);
     window.SSModUI.toast(r.weather.on ? 'Weather on' : 'Weather off', 'info', 1800);

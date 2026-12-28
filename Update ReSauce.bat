@@ -6,14 +6,14 @@ cd /d "%~dp0"
 set /p REPO=<repo.txt
 echo Updating ReSauce from https://github.com/%REPO% ...
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$ErrorActionPreference='Stop';" ^
+  "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor 3072;" ^
   "$dest=(Get-Location).Path; $repo='%REPO%';" ^
   "$tmp=Join-Path $env:TEMP ('resauce-'+[guid]::NewGuid()); New-Item -ItemType Directory $tmp | Out-Null;" ^
   "$zip=Join-Path $tmp 'u.zip';" ^
   "Invoke-WebRequest ('https://github.com/'+$repo+'/archive/refs/heads/main.zip') -OutFile $zip -UseBasicParsing;" ^
-  "Expand-Archive $zip $tmp;" ^
+  "Expand-Archive $zip $tmp; if (-not (Test-Path (Join-Path (Get-ChildItem $tmp -Directory | Select-Object -First 1).FullName 'manifest.json'))) { throw 'The download was not complete.' };" ^
   "$src=(Get-ChildItem $tmp -Directory | Select-Object -First 1).FullName;" ^
-  "robocopy $src $dest /E /XF 'Update ReSauce.bat' /NFL /NDL /NJH /NJS /NP | Out-Null;" ^
+  "robocopy $src $dest /E /XF 'Update ReSauce.bat' 'version.txt' /R:2 /W:2 /NFL /NDL /NJH /NJS /NP | Out-Null; if ($LASTEXITCODE -ge 8) { throw 'Some files could not be copied. Close anything using this folder and try again.' };" ^
   "Set-Content (Join-Path $dest 'version.txt') ([DateTimeOffset]::Now.ToUnixTimeSeconds());" ^
   "Remove-Item $tmp -Recurse -Force;" ^
   "$v=(Get-Content (Join-Path $dest 'manifest.json') -Raw | ConvertFrom-Json).version; Write-Host ('Done: ReSauce v'+$v)"

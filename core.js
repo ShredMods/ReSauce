@@ -3,8 +3,9 @@
  * Reads the game's Unity WebGL data package, swaps rider meshes/textures, writes it back.
  * Pure browser JS, no dependencies. Exposes window.SSModCore.
  */
-(() => {
+(function ssmCore(window) {   // (named: the worker further down is started with this same code)
 'use strict';
+  if (window.__ssRiderMods) return;   // (ReSauce Pro is on too: main.js says so)
 if (window.SSModCore) return;
 const TD = new TextDecoder(), TE = new TextEncoder();
 
@@ -205,7 +206,8 @@ function readSF(u8, name) {
   if (version < 22) throw new Error('Unsupported serialized file version ' + version);
   hr.p = 16; const bigEndian = hr.u8(); hr.p = 20; hr.u32(); hr.i64(); const dataOffset = hr.i64();
   const r = new Reader(u8, !bigEndian); r.p = 48;
-  r.cstr(); r.i32(); const tt = r.bool(); const types = [];
+  const unity = r.cstr(), u6 = parseInt(unity, 10) >= 6000;   // (Unity 6 lays several things out differently from 2022)
+  r.i32(); const tt = r.bool(); const types = [];
   for (let n = r.i32(); n > 0; n--) {
     const cid = r.i32(); r.u8(); r.i16(); if (cid === 114 || cid < 0) r.p += 16; r.p += 16;
     if (tt) { const nn = r.i32(), sb = r.i32(); r.p += nn * 32 + sb; const dc = r.i32(); r.p += dc * 4; }
@@ -218,7 +220,7 @@ function readSF(u8, name) {
   }
   const tableEnd = r.p;
   const metaSize = new DataView(u8.buffer, u8.byteOffset, u8.byteLength).getUint32(20, false);
-  return { name, u8, version, le: !bigEndian, dataOffset, objs, byPid, typeTree: tt, types, tableCountPos, tableEnd, metaSize, adds: [] };
+  return { name, u8, version, unity, u6, le: !bigEndian, dataOffset, objs, byPid, typeTree: tt, types, tableCountPos, tableEnd, metaSize, adds: [] };
 }
 // New object id for an object added to this file (ids are 1..N, kept sorted)
 function newPathId(sf) {
@@ -269,7 +271,10 @@ function writeSF(sf, repl, adds = sf.adds || []) {
 const rd = (sf, o) => { const r = new Reader(sf.u8, sf.le); r.p = o.start; return r; };
 function objName(sf, o) { const r = rd(sf, o); const l = r.i32(); return (l >= 0 && l < 1024) ? TD.decode(r.bytes(l)) : ''; }
 
-/* --- GameObject / Transform / SkinnedMeshRenderer (Unity 2022.3 layouts) --- */
+/* --- GameObject / Transform / SkinnedMeshRenderer (Unity 2022.3 and Unity 6 layouts) ---
+   Unity 6 (6000.3): renderers have 12 more bytes before the materials and one more number after the sorting order; meshes
+   end with their levels of detail; textures and cubemaps lost the fallback format. */
+const smrMats = sf => sf.u6 ? 80 : 68;   // where a renderer's material count is
 function gameObjectName(sf, pid) {
   const o = sf.byPid.get(pid); if (!o || o.classId !== 1) return null;
   const r = rd(sf, o); const n = r.i32(); r.p += n * 12; r.u32(); return r.str();
@@ -280,7 +285,7 @@ function readTransform(sf, pid) {
   return { name: gameObjectName(sf, go.pathId) || ('bone_' + pid), father: father.pathId };
 }
 function readSMR(sf, o) {
-  const r = rd(sf, o); r.p += 68; const nMat = r.i32(); r.p += nMat * 12 + 4 + 36 + 4 + 4; r.i32(); r.p += 4;
+  const r = rd(sf, o); r.p += smrMats(sf); const nMat = r.i32(); r.p += nMat * 12 + 4 + 36 + 4 + 4 + (sf.u6 ? 4 : 0); r.i32(); r.p += 4;
   const mesh = r.pptr(); const bones = []; for (let n = r.i32(); n > 0; n--) bones.push(r.pptr());
   if (nMat < 0 || nMat > 64) throw new Error('bad renderer');
   const nbw = r.i32(); r.p += nbw * 4; r.pptr(); // blend shape weights, root bone
@@ -315,6 +320,8 @@ function readMesh(sf, o) {
   n = r.i32(); m.bakedTriangle = r.bytes(n).slice(); r.align(4);
   m.metrics = [r.f32(), r.f32()];
   r.i64(); m.streamSize = r.u32(); r.str();
+  m.lod = null;   // Unity 6: levels of detail (curve, number of levels, a list of ranges for each submesh)
+  if (sf.u6) { const at = r.p; r.p += 8; m.lodLevels = r.i32(); for (let k = r.i32(); k > 0; k--) { const l = r.i32(); r.p += l * 8; } m.lod = sf.u8.slice(at, r.p); }
   if (r.p !== o.start + o.size) throw new Error('Mesh layout mismatch for ' + m.name);
   if (!m.vertexData.length && m.streamSize) throw new Error('Streamed mesh data is not supported (' + m.name + ')');
   return m;
@@ -382,6 +389,8 @@ function decodeMesh(m) {
 // geo: {positions, normals, uvs, joints(4n, slot bone index), weights(4n), groups:[Uint32Array]} in Unity space
 function writeMesh(m, geo) {
   const nV = geo.positions.length / 3, nb = m.bindPoses.length / 16, P = geo.positions;
+  for (const a of [P, geo.normals, geo.uvs, geo.weights]) for (let i = 0; i < a.length; i++) if (!Number.isFinite(a[i])) a[i] = 0;   // (last line of defence: nothing broken gets into the game's data)
+  for (let i = 0; i < geo.joints.length; i++) if (!(geo.joints[i] >= 0 && geo.joints[i] < nb)) geo.joints[i] = 0;
   const groups = geo.groups.filter(g => g.length).slice();
   const subCount = Math.max(1, m.subMeshes.length);
   while (groups.length > subCount) { const b = groups.pop(), a = groups.pop(); const c = new Uint32Array(a.length + b.length); c.set(a); c.set(b, a.length); groups.push(c); }
@@ -460,6 +469,10 @@ function writeMesh(m, geo) {
   w.i32(m.bakedTriangle.length); w.bytes(m.bakedTriangle); w.align(4);
   w.f32(m.metrics[0]); w.f32(m.metrics[1]);
   w.i64(0); w.u32(0); w.str('');
+  if (m.lod) {
+    if (m.lodLevels <= 1) w.bytes(m.lod);   // (just the one level: same for any shape)
+    else { w.f32(0); w.f32(0); w.i32(1); w.i32(subCount); for (let k = 0; k < subCount; k++) { w.i32(1); w.u32(0); w.u32(0); } }
+  }
   return w.out();
 }
 function hiddenGeo() {
@@ -470,7 +483,7 @@ function hiddenGeo() {
 /* --- Texture2D --- */
 function readTex(sf, o) {
   const r = rd(sf, o), t = { obj: o, sf };
-  t.name = r.str(); t.nameEnd = r.p; r.p += 4; r.p += 2; r.align(4);
+  t.name = r.str(); t.nameEnd = r.p; r.p += sf.u6 ? 1 : 6; r.align(4);
   t.wPos = r.p; t.width = r.i32(); t.height = r.i32(); r.i32(); r.i32(); t.format = r.i32(); t.mipCount = r.i32();
   // m_IsReadable, m_IsPreProcessed, m_IgnoreMipmapLimit, (align), m_MipmapLimitGroupName, m_StreamingMipmaps, (align), m_StreamingMipmapsPriority
   t.afterMip = r.p; r.p += 3; r.align(4); r.str(); r.p += 1; r.align(4); r.i32();
@@ -509,8 +522,8 @@ function readMaterial(sf, o) {
 // The material slots of a part's renderer
 function partMaterials(part) {
   const sf = part.sf, dv = new DataView(sf.u8.buffer, sf.u8.byteOffset, sf.u8.byteLength), o = part.smrObj, out = [];
-  const n = dv.getInt32(o.start + 68, sf.le);
-  for (let i = 0; i < n; i++) out.push({ slotPos: o.start + 72 + i * 12, fileId: dv.getInt32(o.start + 72 + i * 12, sf.le), pathId: dv.getBigInt64(o.start + 76 + i * 12, sf.le) });
+  const at = o.start + smrMats(sf), n = dv.getInt32(at, sf.le);
+  for (let i = 0; i < n; i++) out.push({ slotPos: at + 4 + i * 12, fileId: dv.getInt32(at + 4 + i * 12, sf.le), pathId: dv.getBigInt64(at + 8 + i * 12, sf.le) });
   return out;
 }
 const MAIN_TEX_RE = /^_(MainTex|BaseMap|BaseColorMap|Albedo|Diffuse)$/i;
@@ -588,15 +601,16 @@ function analyze(webBytes) {
   const files = readWebData(webBytes);
   const df = files.find(f => f.name === 'data.unity3d'); if (!df) throw new Error('data.unity3d not found');
   const bundle = readBundle(df.data);
-  const sfs = [];
+  const sfs = [], why = [];
   for (const n of bundle.nodes) {
     if (/\.(resS|resource)$/i.test(n.name)) continue;
-    try { const sf = readSF(n.data, n.name); sf.node = n; sfs.push(sf); } catch (e) { /* not a serialized file */ }
+    try { const sf = readSF(n.data, n.name); sf.node = n; sfs.push(sf); } catch (e) { why.push(n.name + ': ' + e.message); }
   }
-  const parts = [], skel = new Map(), textures = [];
+  let skins = 0; const parts = [], skel = new Map(), textures = [];
   for (const sf of sfs) {
     for (const o of sf.objs) {
       if (o.classId === 137) {
+        skins++;
         try {
           const smr = readSMR(sf, o); if (smr.mesh.fileId !== 0) continue;
           const mo = sf.byPid.get(smr.mesh.pathId); if (!mo || mo.classId !== 43) continue;
@@ -613,12 +627,18 @@ function analyze(webBytes) {
           });
           if (parts.some(p => p.obj === mo)) continue;
           parts.push({ name: mesh.name, sf, obj: mo, mesh, boneNames, vertexCount: mesh.vertexCount, smrObj: o, smrAabb: smr.aabbPos });
-        } catch (e) { /* skip */ }
+        } catch (e) { why.push('part: ' + e.message); }
       } else if (o.classId === 28) {
         try { const t = readTex(sf, o); if (!t.streamSize) textures.push(t); } catch (e) { /* skip */ }
       }
     }
   }
+  if (!parts.length) {   // say so, rather than an empty rider with no reason given
+    const e = new Error('No rider was found in the game\'s files (Unity ' + (bundle.rev || '?') + ', ' + sfs.length + '/' + bundle.nodes.length + ' files read, ' + skins + ' skinned meshes, ' + Math.round(webBytes.length / 1e6) + ' MB' + (why.length ? ', ' + why[0] : '') + ').');
+    e.noRider = true; modelsHealth('rider', true); throw e;
+  }
+  modelsHealth('rider', !KNOWN.some(id => parts.some(p => p.name === id)));   // (none of the names we know: the game renamed its rider's parts)
+  if (!inside) setTimeout(() => { try { cheatsHealth(files); } catch (e) { /* no harm done */ } }, 0);
   // unique names for UI
   const seen = {}; for (const p of parts) { seen[p.name] = (seen[p.name] || 0) + 1; p.id = seen[p.name] > 1 ? p.name + '#' + seen[p.name] : p.name; }
   for (const s of skel.values()) if (s.parent && !skel.has(s.parent)) s.parent = null;
@@ -642,18 +662,35 @@ function riderPositions(A) {
 /* =========================================================== model import (glTF / GLB / OBJ) */
 // extras: Map(lowercase file name -> {name, type, data}) for companion files (.bin, .mtl, textures)
 const MODEL_EXT = /\.(glb|gltf|obj|fbx)$/i, IMAGE_EXT = /\.(png|jpe?g|webp|gif|bmp)$/i;
-const baseName = s => decodeURIComponent(String(s)).split(/[\\/]/).pop().toLowerCase();
+const baseName = s => { s = String(s); try { s = decodeURIComponent(s); } catch (e) { /* a plain % in the name */ } return s.split(/[\\/]/).pop().normalize('NFC').toLowerCase(); };
 const mimeOf = n => /\.jpe?g$/i.test(n) ? 'image/jpeg' : /\.webp$/i.test(n) ? 'image/webp' : /\.gif$/i.test(n) ? 'image/gif' : /\.bmp$/i.test(n) ? 'image/bmp' : 'image/png';
 async function loadModel(name, buf, extras = new Map()) {
+  if (!inside && triangles(name, buf) > 20000) try {
+    const data = new Uint8Array(buf).slice(), ex = new Map([...extras].map(([k, e]) => [k, { name: e.name, type: e.type, data: e.data }]));
+    return await away('load', null, { name, data, extras: ex }, [data.buffer]);
+  } catch (e) { if (e !== NOWORKER) throw e; }
+  return loadHere(name, buf, extras);
+}
+async function loadHere(name, buf, extras) {
   const ext = (name.split('.').pop() || '').toLowerCase();
   const u8 = new Uint8Array(buf);
+  extras = new Map([...extras.values()].map(e => [baseName(e.name), e]));   // (names matched the same way as the links in the model)
+  let model;
+  try { model = readModel(ext, u8, extras); }
+  catch (e) {   // (a cut-off or broken file trips over itself while being read: say so, not "Offset is outside the bounds")
+    if (!(e instanceof RangeError || e instanceof TypeError || e instanceof SyntaxError || (e && e.name === 'InvalidCharacterError')) || /alloc/i.test(e.message)) throw e;
+    console.warn('[ReSauce] reading ' + name, e); throw new Error('"' + name + '" is damaged or incomplete. Export or download it again (.glb works best).');
+  }
+  applyLooseTexture(model, extras);
+  return model;
+}
+function readModel(ext, u8, extras) {
   let model;
   if (ext === 'obj') model = parseOBJ(TD.decode(u8), extras);
   else if (ext === 'fbx') throw new Error('FBX isn\'t supported directly. In Blender: File → Import → FBX, then File → Export → glTF 2.0 (.glb), and drop the .glb here.');
   else if (TD.decode(u8.subarray(0, 4)) === 'glTF') model = parseGLTF(u8, false, extras);
   else if (ext === 'gltf' || u8[0] === 0x7b) model = parseGLTF(u8, true, extras);
   else throw new Error('Unsupported model format. Use .glb, .gltf or .obj');
-  applyLooseTexture(model, extras);
   return model;
 }
 // A folder with a model + one texture image but no material link: use that image for the whole model
@@ -662,9 +699,12 @@ function applyLooseTexture(model, extras) {
   const imgs = [...extras.values()].filter(e => IMAGE_EXT.test(e.name));
   if (!imgs.length) return;
   const pick = imgs.find(e => /diff|albedo|base.?col|color|colour|_d\.|tex/i.test(e.name) && !/norm|rough|metal|spec|ao|occl|emis|height|bump/i.test(e.name))
-    || imgs.find(e => !/norm|rough|metal|spec|ao|occl|emis|height|bump/i.test(e.name)) || imgs[0];
+    || imgs.find(e => !/norm|rough|metal|spec|ao|occl|emis|height|bump/i.test(e.name))
+    || imgs.find(e => !(model.otherMaps && model.otherMaps.has(baseName(e.name))) && !/(^|[^a-z])(norm(al)?s?|nrm|rough(ness)?|metal(lic|ness)?|orm|ao|occlusion|emissive|height|bump)([^a-z]|$)/i.test(e.name));
+  if (!pick) return;   // (only a bump or gloss map: not a picture to wear)
   model.images.push({ bytes: new Uint8Array(pick.data), mime: pick.type || mimeOf(pick.name) });
   const idx = model.images.length - 1;
+  if (model.notes) model.notes = model.notes.filter(n => !/^its texture/.test(n));
   if (!model.materials.length) { model.materials.push({ image: idx, color: [1, 1, 1, 1] }); model.groups.forEach(g => { g.mat = 0; }); }
   else { model.materials.forEach(m => { m.image = idx; m.color = [1, 1, 1, 1]; }); model.groups.forEach(g => { if (g.mat < 0) g.mat = 0; }); }
 }
@@ -673,46 +713,62 @@ function parseGLTF(u8, isJson, extras = new Map()) {
   if (isJson) json = JSON.parse(TD.decode(u8));
   else {
     const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength); let p = 12;
-    while (p < u8.length) {
+    if (dv.getUint32(4, true) < 2) throw new Error('This .glb is in the old glTF 1.0 format. Open it in Blender and export it again as glTF 2.0 (.glb).');
+    while (p + 8 <= u8.length) {
       const len = dv.getUint32(p, true), type = dv.getUint32(p + 4, true), chunk = u8.subarray(p + 8, p + 8 + len);
       if (type === 0x4E4F534A) json = JSON.parse(TD.decode(chunk)); else if (type === 0x004E4942) bin = chunk;
       p += 8 + len;
     }
   }
+  if (!json) throw new TypeError('no JSON in this .glb');
+  const notes = [], packed = x => new Error('This model is compressed with ' + x + ', which can\'t be read here. Export it again without compression (in Blender: untick Compression in the glTF export).');
   const buffers = (json.buffers || []).map((b, i) => {
-    if (b.uri === undefined) return bin;
+    if (b.uri === undefined) return i === 0 ? bin : null;
     const m = /^data:.*?;base64,(.*)$/.exec(b.uri);
     if (!m) {
       const ex = extras.get(baseName(b.uri));
       if (ex) return new Uint8Array(ex.data);
       throw new Error('This .gltf needs the file "' + baseName(b.uri) + '". Drop the whole folder (or select all its files), or export a single .glb.');
     }
-    const s = atob(m[1]), a = new Uint8Array(s.length); for (let k = 0; k < s.length; k++) a[k] = s.charCodeAt(k); return a;
+    const s = atob(decodeURIComponent(m[1])), a = new Uint8Array(s.length); for (let k = 0; k < s.length; k++) a[k] = s.charCodeAt(k); return a;
   });
   const CS = { 5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4 }, NC = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT4: 16 };
   const acc = (i) => {
     const a = json.accessors[i], comps = NC[a.type], out = new Float32Array(a.count * comps);
-    if (a.bufferView === undefined) return { data: out, comps };
-    const bv = json.bufferViews[a.bufferView], buf = buffers[bv.buffer], cs = CS[a.componentType];
-    const stride = bv.byteStride || cs * comps, base = (bv.byteOffset || 0) + (a.byteOffset || 0);
-    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength), ct = a.componentType, nz = a.normalized;
-    for (let i = 0; i < a.count; i++) for (let c = 0; c < comps; c++) {
-      const o = base + i * stride + c * cs; let v;
-      switch (ct) {
-        case 5126: v = dv.getFloat32(o, true); break; case 5121: v = dv.getUint8(o); if (nz) v /= 255; break;
-        case 5123: v = dv.getUint16(o, true); if (nz) v /= 65535; break; case 5125: v = dv.getUint32(o, true); break;
-        case 5120: v = dv.getInt8(o); if (nz) v = Math.max(v / 127, -1); break; case 5122: v = dv.getInt16(o, true); if (nz) v = Math.max(v / 32767, -1); break;
+    const fill = (bvi, off, ct, n, cn, nz, put) => {   // n rows of cn numbers from a buffer view
+      const bv = json.bufferViews[bvi], buf = buffers[bv.buffer], cs = CS[ct], stride = bv.byteStride || cs * cn, base = (bv.byteOffset || 0) + (off || 0);
+      if (bv.extensions && (bv.extensions.EXT_meshopt_compression || bv.extensions.KHR_meshopt_compression) && !(buf && json.buffers[bv.buffer].uri)) throw packed('meshopt');
+      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      for (let i = 0; i < n; i++) for (let c = 0; c < cn; c++) {
+        const o = base + i * stride + c * cs; let v;
+        switch (ct) {
+          case 5126: v = dv.getFloat32(o, true); break; case 5121: v = dv.getUint8(o); if (nz) v /= 255; break;
+          case 5123: v = dv.getUint16(o, true); if (nz) v /= 65535; break; case 5125: v = dv.getUint32(o, true); break;
+          case 5120: v = dv.getInt8(o); if (nz) v = Math.max(v / 127, -1); break; case 5122: v = dv.getInt16(o, true); if (nz) v = Math.max(v / 32767, -1); break;
+        }
+        put(i, c, v);
       }
-      out[i * comps + c] = v;
+    };
+    if (a.bufferView !== undefined) fill(a.bufferView, a.byteOffset, a.componentType, a.count, comps, a.normalized, (i, c, v) => { out[i * comps + c] = v; });
+    if (a.sparse) {   // a few rows stored apart, over the rest
+      const S = a.sparse, at = new Uint32Array(S.count); fill(S.indices.bufferView, S.indices.byteOffset, S.indices.componentType, S.count, 1, false, (i, c, v) => { at[i] = v; });
+      fill(S.values.bufferView, S.values.byteOffset, a.componentType, S.count, comps, a.normalized, (i, c, v) => { out[at[i] * comps + c] = v; });
     }
     return { data: out, comps };
   };
   const nodes = (json.nodes || []).map((n, i) => ({ i, name: n.name || ('node' + i), parent: -1, local: n.matrix ? Float64Array.from(n.matrix) : M.fromTRS(n.translation, n.rotation, n.scale), src: n }));
   nodes.forEach(n => (n.src.children || []).forEach(c => { nodes[c].parent = n.i; }));
+  for (const n of nodes) { let p = n.parent, k = 0; while (p >= 0 && k++ <= nodes.length) p = nodes[p].parent; if (p >= 0) throw new TypeError('nodes in a circle'); }
   const world = new Array(nodes.length);
   const getW = i => world[i] || (world[i] = nodes[i].parent < 0 ? nodes[i].local : M.mul(getW(nodes[i].parent), nodes[i].local));
   nodes.forEach(n => getW(n.i));
   const jointNodes = new Set(); (json.skins || []).forEach(s => s.joints.forEach(j => jointNodes.add(j)));
+  // several scenes in one file: just the one it opens with (when that has something in it)
+  let shown = null;
+  if ((json.scenes || []).length > 1) {
+    const seen = new Set(), visit = i => { if (seen.has(i)) return; seen.add(i); (nodes[i].src.children || []).forEach(visit); };
+    ((json.scenes[json.scene || 0] || {}).nodes || []).forEach(visit); if ([...seen].some(i => nodes[i].src.mesh !== undefined)) shown = seen;
+  }
   // images & materials
   const images = (json.images || []).map(im => {
     if (im.bufferView !== undefined) { const bv = json.bufferViews[im.bufferView]; const b = buffers[bv.buffer]; return { bytes: b.subarray(bv.byteOffset || 0, (bv.byteOffset || 0) + bv.byteLength), mime: im.mimeType || 'image/png' }; }
@@ -722,15 +778,25 @@ function parseGLTF(u8, isJson, extras = new Map()) {
     if (ex) return { bytes: new Uint8Array(ex.data), mime: ex.type || mimeOf(ex.name) };
     return null;
   });
+  const worn = new Set();   // images used as colour (the others are bump, gloss... maps)
   const materials = (json.materials || []).map(mt => {
-    const pbr = mt.pbrMetallicRoughness || {}; let image = null;
-    if (pbr.baseColorTexture) { const tx = json.textures[pbr.baseColorTexture.index]; const src = tx.source !== undefined ? tx.source : (tx.extensions && Object.values(tx.extensions)[0] && Object.values(tx.extensions)[0].source); image = src !== undefined ? src : null; }
-    return { image, color: pbr.baseColorFactor || [1, 1, 1, 1] };
+    const pbr = mt.pbrMetallicRoughness || {}, sg = (mt.extensions || {}).KHR_materials_pbrSpecularGlossiness || {}, tex = pbr.baseColorTexture || sg.diffuseTexture; let image = null, uv = null;   // (specular/glossiness: older Sketchfab and Substance exports)
+    if (tex) {
+      const tx = (json.textures || [])[tex.index] || {}, src = tx.source !== undefined ? tx.source : (tx.extensions && Object.values(tx.extensions)[0] && Object.values(tx.extensions)[0].source); image = src !== undefined ? src : null;
+      const tr = (tex.extensions || {}).KHR_texture_transform, set = tr && tr.texCoord !== undefined ? tr.texCoord : tex.texCoord || 0;
+      if (tr || set) { const o = (tr && tr.offset) || [0, 0], sc = (tr && tr.scale) || [1, 1], r = (tr && tr.rotation) || 0, c = Math.cos(r), s = Math.sin(r); uv = { set, at: (u, v) => [o[0] + c * sc[0] * u + s * sc[1] * v, o[1] - s * sc[0] * u + c * sc[1] * v] }; }
+      const im = image !== null && images[image], src0 = image !== null && (json.images || [])[image]; if (image !== null) worn.add(image);
+      if (im && (/ktx2/i.test(im.mime) || (im.bytes[0] === 0xAB && im.bytes[1] === 0x4B && im.bytes[2] === 0x54 && im.bytes[3] === 0x58))) { images[image] = null; notes.push('its texture is KTX2 (Basis), which can\'t be read here: export it with PNG or JPG textures'); }
+      else if (!im) notes.push(src0 && src0.uri && !/^data:/.test(src0.uri) ? (/\.ktx2$/i.test(src0.uri) ? 'its texture is KTX2 (Basis), which can\'t be read here: export it with PNG or JPG textures' : 'its texture "' + baseName(src0.uri) + '" wasn\'t with it: drop the whole folder') : 'its texture is missing from the file');
+    }
+    return { image, uv, color: pbr.baseColorFactor || sg.diffuseFactor || [1, 1, 1, 1] };
   });
-  const out = { verts: [], normals: [], uvs: [], jn: [], jw: [], groups: new Map(), skinned: false, images, materials, joints: [] };
+  const otherMaps = new Set(); (json.images || []).forEach((im, i) => { if (!worn.has(i) && im.uri && !/^data:/.test(im.uri)) otherMaps.add(baseName(im.uri)); });
+  const out = { verts: [], normals: [], uvs: [], jn: [], jw: [], groups: new Map(), skinned: false, images, materials, joints: [], notes, otherMaps };
+  const det3 = m => m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) + m[8] * (m[1] * m[6] - m[2] * m[5]);
   const vbase = () => out.verts.length / 3;
   for (const n of nodes) {
-    if (n.src.mesh === undefined) continue;
+    if (n.src.mesh === undefined || (shown && !shown.has(n.i))) continue;
     const mesh = json.meshes[n.src.mesh];
     const skin = n.src.skin !== undefined ? json.skins[n.src.skin] : null;
     let jointMats = null;
@@ -741,15 +807,25 @@ function parseGLTF(u8, isJson, extras = new Map()) {
     // rigid attachment to an ancestor joint (accessories parented to bones)
     let rigidJoint = -1; for (let p = n.parent; p >= 0; p = nodes[p].parent) if (jointNodes.has(p)) { rigidJoint = p; break; }
     if (jointNodes.has(n.i)) rigidJoint = n.i;
+    const wI = M.inv(world[n.i]), nrm = (x, y, z) => [wI[0] * x + wI[1] * y + wI[2] * z, wI[4] * x + wI[5] * y + wI[6] * z, wI[8] * x + wI[9] * y + wI[10] * z];   // (normals: the other way round for a stretched or squashed object)
     for (const prim of mesh.primitives) {
-      if ((prim.mode === undefined ? 4 : prim.mode) !== 4 || prim.attributes.POSITION === undefined) continue;
+      const mode = prim.mode === undefined ? 4 : prim.mode;
+      if (mode < 4 || prim.attributes.POSITION === undefined) continue;
+      if (prim.extensions && prim.extensions.KHR_draco_mesh_compression && json.accessors[prim.attributes.POSITION].bufferView === undefined) throw packed('Draco');
       const P = acc(prim.attributes.POSITION).data, cnt = P.length / 3;
       const Nn = prim.attributes.NORMAL !== undefined ? acc(prim.attributes.NORMAL).data : null;
-      const T = prim.attributes.TEXCOORD_0 !== undefined ? acc(prim.attributes.TEXCOORD_0).data : null;
+      const tw = prim.material !== undefined && materials[prim.material] && materials[prim.material].uv, tset = tw && prim.attributes['TEXCOORD_' + tw.set] !== undefined ? 'TEXCOORD_' + tw.set : 'TEXCOORD_0';
+      const T = prim.attributes[tset] !== undefined ? acc(prim.attributes[tset]).data : null;
       const isSkinned = skin && prim.attributes.JOINTS_0 !== undefined && prim.attributes.WEIGHTS_0 !== undefined;
       const Jd = isSkinned ? acc(prim.attributes.JOINTS_0).data : null, Wd = isSkinned ? acc(prim.attributes.WEIGHTS_0).data : null;
       const base = vbase();
+      let idx = prim.indices !== undefined ? acc(prim.indices).data : Float32Array.from({ length: cnt }, (_, i) => i);
+      if (mode > 4) { const t = []; for (let i = 0; i + 2 < idx.length; i++) { if (mode === 6) t.push(idx[0], idx[i + 1], idx[i + 2]); else if (i % 2) t.push(idx[i + 1], idx[i], idx[i + 2]); else t.push(idx[i], idx[i + 1], idx[i + 2]); } idx = t; }   // strips and fans
+      // many small pieces that share one big list of points: take only the points this piece uses
+      const used = new Uint8Array(cnt); let nu = 0; for (let i = 0; i < idx.length; i++) if (idx[i] < cnt && !used[idx[i]]) { used[idx[i]] = 1; nu++; }
+      const some = nu * 2 < cnt, id = some ? new Int32Array(cnt).fill(-1) : null; let ni = 0;
       for (let i = 0; i < cnt; i++) {
+        if (some) { if (!used[i]) continue; id[i] = ni++; }
         const x = P[i * 3], y = P[i * 3 + 1], z = P[i * 3 + 2];
         let p, nn = Nn ? [Nn[i * 3], Nn[i * 3 + 1], Nn[i * 3 + 2]] : [0, 0, 0];
         if (isSkinned) {
@@ -763,19 +839,21 @@ function parseGLTF(u8, isJson, extras = new Map()) {
           for (let k = 0; k < 4; k++) { const wgt = Wd[i * 4 + k]; out.jn.push(wgt > 0 ? skin.joints[Jd[i * 4 + k]] : -1); out.jw.push(wgt > 0 ? wgt : 0); }
           out.skinned = true;
         } else {
-          p = M.pt(world[n.i], x, y, z); nn = M.dir(world[n.i], ...nn);
+          p = M.pt(world[n.i], x, y, z); nn = nrm(...nn);
           out.jn.push(rigidJoint, -1, -1, -1); out.jw.push(rigidJoint >= 0 ? 1 : 0, 0, 0, 0);
         }
         out.verts.push(p[0], p[1], p[2]); const nl = V.len(nn) > 1e-8 ? V.norm(nn) : [0, 0, 0]; out.normals.push(nl[0], nl[1], nl[2]);
-        out.uvs.push(T ? T[i * 2] : 0, T ? T[i * 2 + 1] : 0);
+        if (T && tw) out.uvs.push(...tw.at(T[i * 2], T[i * 2 + 1])); else out.uvs.push(T ? T[i * 2] : 0, T ? T[i * 2 + 1] : 0);
       }
-      const idx = prim.indices !== undefined ? acc(prim.indices).data : Float32Array.from({ length: cnt }, (_, i) => i);
       const mat = prim.material !== undefined ? prim.material : -1;
+      if (prim.attributes.COLOR_0 !== undefined && !(materials[mat] && materials[mat].image !== null) && acc(prim.attributes.COLOR_0).data.some(v => v < 0.99)) notes.push('its colours are painted on its points (vertex colours), which can\'t be shown here: bake them to a texture');
       if (!out.groups.has(mat)) out.groups.set(mat, []);
-      const g = out.groups.get(mat); for (let i = 0; i < idx.length; i++) g.push(idx[i] + base);
+      const flip = det3(isSkinned && jointMats[0] ? jointMats[0] : world[n.i]) < 0;   // a mirrored object: its triangles turn the other way
+      const g = out.groups.get(mat), to = i => id ? (idx[i] < cnt ? id[idx[i]] : -1) + base : idx[i] < cnt ? idx[i] + base : -1;
+      for (let i = 0; i + 2 < idx.length; i += 3) g.push(to(i), to(flip ? i + 2 : i + 1), to(flip ? i + 1 : i + 2));
     }
   }
-  if (!out.verts.length) throw new Error('No triangle meshes found in this model');
+  if (!out.verts.length) throw new Error('There\'s no solid shape in this model (only lines, points or empty objects).');
   out.joints = nodes.map(n => ({ name: n.name, parent: n.parent, pos: [world[n.i][12], world[n.i][13], world[n.i][14]], isJoint: jointNodes.has(n.i) }));
   return finishModel(out);
 }
@@ -786,23 +864,25 @@ function parseMTL(text, extras, out) {
     const sp = line.split(/\s+/), k = sp[0].toLowerCase();
     if (k === 'newmtl') { cur = { image: null, color: [1, 1, 1, 1] }; mats.set(line.slice(7).trim(), cur); }
     else if (!cur) continue;
-    else if (k === 'kd') cur.color = [+sp[1], +sp[2], +sp[3], 1];
+    else if (k === 'kd') { const c = sp.slice(1, 4).map(Number); if (cur.image === null && c.length === 3 && c.every(isFinite)) cur.color = [...c, 1]; }
     else if (k === 'map_kd') {
-      const file = baseName(line.replace(/^map_kd\s+/i, '').replace(/(^|\s)-\w+\s+\S+/g, '').trim().split(/\s+/).pop());
-      const ex = extras.get(file);
+      const raw2 = line.replace(/^map_kd\s+/i, '').trim(), rest = raw2.replace(/(^|\s)-\w+(\s+(-?[\d.]+|on|off)(?=\s))*/gi, ' ').trim();   // (options like "-s 1 1 1" go; names may have spaces)
+      const ex = extras.get(baseName(raw2)) || extras.get(baseName(rest)) || extras.get(baseName(rest.split(/\s+/).pop()));
       if (ex) { out.images.push({ bytes: new Uint8Array(ex.data), mime: ex.type || mimeOf(ex.name) }); cur.image = out.images.length - 1; cur.color = [1, 1, 1, 1]; }
+      else out.notes.push('its texture "' + baseName(rest) + '" wasn\'t with it: drop the whole folder');
     }
   }
   return mats;
 }
 function parseOBJ(text, extras = new Map()) {
-  const v = [], vt = [], vn = [], out = { verts: [], normals: [], uvs: [], jn: [], jw: [], groups: new Map(), skinned: false, images: [], materials: [], joints: [] };
-  const matIdx = new Map(); let cur = -1; const cache = new Map();
+  const v = [], vt = [], vn = [], out = { verts: [], normals: [], uvs: [], jn: [], jw: [], groups: new Map(), skinned: false, images: [], materials: [], joints: [], notes: [] };
+  const matIdx = new Map(); let cur = -1, cache = new Map(); const caches = new Map([[-1, cache]]);   // (each material gets its own points: their texture spots move apart when textures are packed)
   let mtl = new Map();
   const lib = /^\s*mtllib\s+(.+)$/m.exec(text);
-  const mtlFile = lib ? extras.get(baseName(lib[1].trim())) : [...extras.values()].find(e => /\.mtl$/i.test(e.name));
+  const mtlFile = (lib && extras.get(baseName(lib[1].trim()))) || [...extras.values()].find(e => /\.mtl$/i.test(e.name));
   if (mtlFile) mtl = parseMTL(TD.decode(new Uint8Array(mtlFile.data)), extras, out);
   const vid = (tok) => {
+    if (tok.indexOf('-') >= 0) tok = tok.split('/').map((s, i) => s && +s < 0 ? (i === 1 ? vt.length / 2 : (i ? vn : v).length / 3) + (+s) + 1 : s).join('/');   // (counted back from here: a different point each time)
     if (cache.has(tok)) return cache.get(tok);
     const [a, b, c] = tok.split('/'); const ix = (s, arr) => { const k = parseInt(s, 10); return k < 0 ? arr.length / (arr === vt ? 2 : 3) + k : k - 1; };
     const pi = ix(a, v); out.verts.push(v[pi * 3], v[pi * 3 + 1], v[pi * 3 + 2]);
@@ -817,21 +897,33 @@ function parseOBJ(text, extras = new Map()) {
     if (k === 'v') v.push(+parts[1], +parts[2], +parts[3]);
     else if (k === 'vt') vt.push(+parts[1], +(parts[2] || 0));
     else if (k === 'vn') vn.push(+parts[1], +parts[2], +parts[3]);
-    else if (k === 'usemtl') { const nm = line.slice(7).trim(); if (!matIdx.has(nm)) { matIdx.set(nm, out.materials.length); out.materials.push(mtl.get(nm) || { image: null, color: [1, 1, 1, 1] }); } cur = matIdx.get(nm); }
+    else if (k === 'usemtl') { const nm = line.slice(7).trim(); if (!matIdx.has(nm)) { matIdx.set(nm, out.materials.length); out.materials.push(mtl.get(nm) || { image: null, color: [1, 1, 1, 1] }); } cur = matIdx.get(nm); if (!caches.has(cur)) caches.set(cur, new Map()); cache = caches.get(cur); }
     else if (k === 'f') {
       const ids = parts.slice(1).map(vid); if (!out.groups.has(cur)) out.groups.set(cur, []);
       const g = out.groups.get(cur); for (let i = 1; i + 1 < ids.length; i++) g.push(ids[0], ids[i], ids[i + 1]);
     }
   }
-  if (!out.verts.length) throw new Error('No geometry in OBJ');
+  if (!out.verts.length) throw new Error('There\'s no solid shape in this .obj (no faces).');
   return finishModel(out);
 }
 function finishModel(o) {
   const m = {
     positions: Float32Array.from(o.verts), normals: Float32Array.from(o.normals), uvs: Float32Array.from(o.uvs),
-    jn: Int32Array.from(o.jn), jw: Float32Array.from(o.jw), groups: [...o.groups.entries()].map(([mat, idx]) => ({ mat, indices: Uint32Array.from(idx) })),
-    skinned: o.skinned, images: o.images, materials: o.materials, joints: o.joints,
+    jn: Int32Array.from(o.jn), jw: Float32Array.from(o.jw), groups: [],
+    skinned: o.skinned, images: o.images, materials: o.materials, joints: o.joints, notes: [...new Set(o.notes || [])], otherMaps: o.otherMaps,
   };
+  // broken numbers would end up in the game's own data: triangles that use one (or a point that isn't there) are left out
+  const nV = m.positions.length / 3, badV = new Uint8Array(nV); let good = -1, nBad = 0, lost = 0;
+  for (let i = 0; i < nV; i++) { let ok = true; for (let k = 0; k < 3; k++) if (!(Math.abs(m.positions[i * 3 + k]) < 1e9)) ok = false; if (ok) { if (good < 0) good = i; } else { badV[i] = 1; nBad++; } }
+  if (nBad && good >= 0) for (let i = 0; i < nV; i++) if (badV[i]) for (let k = 0; k < 3; k++) m.positions[i * 3 + k] = m.positions[good * 3 + k];
+  for (const a of [m.normals, m.uvs, m.jw]) for (let i = 0; i < a.length; i++) if (!Number.isFinite(a[i])) a[i] = 0;
+  for (const [mat, idx] of o.groups) {
+    const out = new Uint32Array(idx.length - idx.length % 3); let n = 0;
+    for (let t = 0; t < out.length; t += 3) { const a = idx[t], b = idx[t + 1], c = idx[t + 2]; if (a >= 0 && b >= 0 && c >= 0 && a < nV && b < nV && c < nV && !badV[a] && !badV[b] && !badV[c]) { out[n++] = a; out[n++] = b; out[n++] = c; } else lost++; }
+    if (n) m.groups.push({ mat, indices: n < out.length ? out.slice(0, n) : out });
+  }
+  if (!m.groups.length) throw new Error('There\'s no solid shape in this model (it has no usable triangles).');
+  if (lost) m.notes.push(lost + ' broken triangle' + (lost > 1 ? 's' : '') + ' left out');
   // compute missing normals
   let missing = false; for (let i = 0; i < m.normals.length; i += 3) if (!m.normals[i] && !m.normals[i + 1] && !m.normals[i + 2]) { missing = true; break; }
   if (missing) {
@@ -841,7 +933,7 @@ function finishModel(o) {
       const n = V.cross(V.sub([P[b * 3], P[b * 3 + 1], P[b * 3 + 2]], [P[a * 3], P[a * 3 + 1], P[a * 3 + 2]]), V.sub([P[c * 3], P[c * 3 + 1], P[c * 3 + 2]], [P[a * 3], P[a * 3 + 1], P[a * 3 + 2]]));
       for (const i of [a, b, c]) { acc[i * 3] += n[0]; acc[i * 3 + 1] += n[1]; acc[i * 3 + 2] += n[2]; }
     }
-    for (let i = 0; i < m.normals.length; i += 3) if (!m.normals[i] && !m.normals[i + 1] && !m.normals[i + 2]) { const n = V.norm([acc[i], acc[i + 1], acc[i + 2]]); m.normals[i] = n[0]; m.normals[i + 1] = n[1]; m.normals[i + 2] = n[2]; }
+    for (let i = 0; i < m.normals.length; i += 3) if (!m.normals[i] && !m.normals[i + 1] && !m.normals[i + 2]) { let n = V.norm([acc[i], acc[i + 1], acc[i + 2]]); if (!n[0] && !n[1] && !n[2]) n = [0, 1, 0]; m.normals[i] = n[0]; m.normals[i + 1] = n[1]; m.normals[i + 2] = n[2]; }
   }
   return m;
 }
@@ -900,11 +992,277 @@ function boundsAlong(P, frame) {
   for (let i = 0; i < P.length; i += 3) for (let a = 0; a < 3; a++) { const v = ax[a][0] * P[i] + ax[a][1] * P[i + 1] + ax[a][2] * P[i + 2]; if (v < mn[a]) mn[a] = v; if (v > mx[a]) mx[a] = v; }
   return { mn, mx };
 }
+/* ---- rigging transfer: an unrigged model takes its bone weights from the game part it replaces ----
+   Every point of the model looks up the closest spot on the game's own part (the artists' smooth weights) and copies
+   the weights there, blended across that triangle. Points that reach past the original (a long hem, a hood, baggy
+   legs) take them from the closest spot on the rest of the rider's body instead. Then the weights are smoothed over
+   the model's own surface (with the seams where its UVs split welded together), so nothing tears or creases. */
+function partSkin(A, part) {
+  A._skin = A._skin || new Map(); if (A._skin.has(part)) return A._skin.get(part);
+  const d = decodeMesh(part.mesh); let out = null;
+  if (d.joints && d.weights && part.boneNames.length) {
+    const tris = []; for (const g of d.groups) { const ix = g.indices || g; for (let t = 0; t + 2 < ix.length; t += 3) tris.push(ix[t], ix[t + 1], ix[t + 2]); }
+    const wOf = i => { const m = new Map(); for (let k = 0; k < 4; k++) { const w = d.weights[i * 4 + k]; if (w > 1e-4) { const nm = part.boneNames[d.joints[i * 4 + k]]; if (nm) m.set(nm, (m.get(nm) || 0) + w); } } return m; };
+    out = { P: d.positions, tris, w: Array.from({ length: d.count }, (_, i) => wOf(i)) };
+  }
+  A._skin.set(part, out); return out;
+}
+function triGrid(srcs, cell) {   // triangles of several skinned meshes, bucketed by their boxes
+  const g = new Map(), list = [], min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity], key = (x, y, z) => ((x + 4096) * 8192 + y + 4096) * 8192 + z + 4096;   // (one number: looked up millions of times)
+  for (const s of srcs) for (let t = 0; t + 2 < s.tris.length; t += 3) {
+    const a = s.tris[t], b = s.tris[t + 1], c = s.tris[t + 2], P = s.P, id = list.length;
+    list.push({ s, a, b, c });
+    const lo = [0, 1, 2].map(k => Math.floor(Math.min(P[a * 3 + k], P[b * 3 + k], P[c * 3 + k]) / cell)), hi = [0, 1, 2].map(k => Math.floor(Math.max(P[a * 3 + k], P[b * 3 + k], P[c * 3 + k]) / cell));
+    for (let k = 0; k < 3; k++) { min[k] = Math.min(min[k], lo[k]); max[k] = Math.max(max[k], hi[k]); }
+    for (let x = lo[0]; x <= hi[0]; x++) for (let y = lo[1]; y <= hi[1]; y++) for (let z = lo[2]; z <= hi[2]; z++) { const k = key(x, y, z); let a2 = g.get(k); if (!a2) g.set(k, (a2 = [])); a2.push(id); }
+  }
+  return { g, list, cell, key, min, max };
+}
+function closestOnTri(p, a, b, c) {   // closest point on triangle abc to p, as barycentric weights (Ericson)
+  const ab = V.sub(b, a), ac = V.sub(c, a), ap = V.sub(p, a), d1 = V.dot(ab, ap), d2 = V.dot(ac, ap);
+  if (d1 <= 0 && d2 <= 0) return [1, 0, 0];
+  const bp = V.sub(p, b), d3 = V.dot(ab, bp), d4 = V.dot(ac, bp); if (d3 >= 0 && d4 <= d3) return [0, 1, 0];
+  const vc = d1 * d4 - d3 * d2; if (vc <= 0 && d1 >= 0 && d3 <= 0) { const v = d1 / (d1 - d3); return [1 - v, v, 0]; }
+  const cp = V.sub(p, c), d5 = V.dot(ab, cp), d6 = V.dot(ac, cp); if (d6 >= 0 && d5 <= d6) return [0, 0, 1];
+  const vb = d5 * d2 - d1 * d6; if (vb <= 0 && d2 >= 0 && d6 <= 0) { const w = d2 / (d2 - d6); return [1 - w, 0, w]; }
+  const va = d3 * d6 - d5 * d4; if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) { const w = (d4 - d3) / ((d4 - d3) + (d5 - d6)); return [0, 1 - w, w]; }
+  const den = 1 / (va + vb + vc), v = vb * den, w = vc * den; return [1 - v - w, v, w];
+}
+function nearestOn(G, p, maxR = 1.5) {   // {d, weights:Map} of the closest triangle, searching outward ring by ring
+  const c0 = p.map(v => Math.floor(v / G.cell)); let best = null, bestD = Infinity; const seen = new Set();
+  const lo = c0.map((v, k) => G.min[k] - v), hi = c0.map((v, k) => G.max[k] - v);   // (only where the grid has anything, and only the ring's shell)
+  for (let r = Math.max(0, ...lo, ...hi.map(v => -v)); r * G.cell <= maxR; r++) {
+    if (best && (r - 1) * G.cell > bestD) break;
+    const x1 = Math.min(r, hi[0]), y1 = Math.min(r, hi[1]), z0 = Math.max(-r, lo[2]), z1 = Math.min(r, hi[2]);
+    for (let x = Math.max(-r, lo[0]); x <= x1; x++) for (let y = Math.max(-r, lo[1]); y <= y1; y++) for (let edge = Math.abs(x) === r || Math.abs(y) === r, z = edge ? z0 : -r; z <= z1; z += edge ? 1 : 2 * r) {
+      if (z < z0) continue;
+      const ids = G.g.get(G.key(c0[0] + x, c0[1] + y, c0[2] + z)); if (!ids) continue;
+      for (const id of ids) {
+        if (seen.has(id)) continue; seen.add(id); const T = G.list[id], P = T.s.P;
+        const a = [P[T.a * 3], P[T.a * 3 + 1], P[T.a * 3 + 2]], b = [P[T.b * 3], P[T.b * 3 + 1], P[T.b * 3 + 2]], c = [P[T.c * 3], P[T.c * 3 + 1], P[T.c * 3 + 2]];
+        const bc = closestOnTri(p, a, b, c), q = [0, 1, 2].map(k => a[k] * bc[0] + b[k] * bc[1] + c[k] * bc[2]), d = V.len(V.sub(p, q));
+        if (d < bestD) { bestD = d; best = { T, bc }; }
+      }
+    }
+  }
+  if (!best) return null;
+  const m = new Map(), { T, bc } = best;
+  [T.a, T.b, T.c].forEach((vi, k) => { if (bc[k] <= 0) return; for (const [n, w] of T.s.w[vi]) m.set(n, (m.get(n) || 0) + w * bc[k]); });
+  return { d: bestD, w: m };
+}
+// P: the model's points (already fitted, in the game's mesh space); tris: its triangles. Fills vNames/vW (4 per point).
+/* ---- tops (hoodies, jackets, T-shirts): fitted by landmarks ----
+   The same measure is taken of your model and of the game's own top: the torso (its width low down), each sleeve's
+   line (the points well out to the side), where that line leaves the body (the shoulder), the cuff and how thick the
+   sleeve is. Then: size from cuff-to-cuff span (steady across tops, whatever their length or bagginess), shoulders
+   onto the game top's shoulders, and each sleeve swung onto the arm and stretched so its cuff lands where the game's
+   does. Only points close to a sleeve's line move with it, so hems, pockets and flaps stay where they are. */
+function topLandmarks(P, frame) {
+  const n = P.length / 3, X = i => V.dot(frame.lat, [P[i * 3], P[i * 3 + 1], P[i * 3 + 2]]), Y = i => V.dot(frame.up, [P[i * 3], P[i * 3 + 1], P[i * 3 + 2]]);
+  let ylo = Infinity, yhi = -Infinity, xlo = Infinity, xhi = -Infinity; for (let i = 0; i < n; i++) { const y = Y(i), x = X(i); ylo = Math.min(ylo, y); yhi = Math.max(yhi, y); xlo = Math.min(xlo, x); xhi = Math.max(xhi, x); }
+  const H = yhi - ylo || 1, low = []; for (let i = 0; i < n; i++) if (Y(i) < ylo + 0.18 * H) low.push(X(i));
+  if (low.length < 10) return null; low.sort((a, b) => a - b);
+  const cx = (low[Math.floor(low.length * 0.03)] + low[Math.floor(low.length * 0.97)]) / 2, th = (low[Math.floor(low.length * 0.97)] - low[Math.floor(low.length * 0.03)]) / 2;
+  const sides = {};
+  for (const side of [1, -1]) {
+    const pts = []; for (let i = 0; i < n; i++) if (side * (X(i) - cx) > th * 1.3) pts.push([P[i * 3], P[i * 3 + 1], P[i * 3 + 2]]);
+    if (pts.length < 20) return null;
+    let m = [0, 0, 0]; for (const p of pts) m = V.add(m, p); m = V.scale(m, 1 / pts.length);
+    const C = new Array(9).fill(0); for (const p of pts) { const d = V.sub(p, m); for (let r = 0; r < 3; r++) for (let k = 0; k < 3; k++) C[r * 3 + k] += d[r] * d[k]; }
+    let d = V.norm(eig3(C)[0].vec); if (side * V.dot(d, frame.lat) < 0) d = V.scale(d, -1);
+    const dl = side * V.dot(d, frame.lat); if (dl < 0.2) return null;   // (sleeves pointing more down than out: not a top we can read)
+    const S = V.add(m, V.scale(d, (side * th * 0.95 - (V.dot(frame.lat, m) - cx)) / (side * dl)));   // where the line meets the torso's side
+    let tmax = 0; for (const p of pts) tmax = Math.max(tmax, V.dot(V.sub(p, S), d));
+    const far = pts.filter(p => V.dot(V.sub(p, S), d) > 0.5 * tmax).map(p => { const v = V.sub(p, S); return V.len(V.sub(v, V.scale(d, V.dot(v, d)))); }).sort((a, b) => a - b);
+    sides[side] = { S, d, len: tmax, rad: far.length ? far[Math.floor(far.length / 2)] : 0.05 * tmax };
+  }
+  const L = sides[1], R = sides[-1];
+  return { L, R, th, cx, span: L.len + R.len + V.len(V.sub(L.S, R.S)), mid: V.scale(V.add(L.S, R.S), 0.5) };
+}
+function fitTop(A, part, P, N, frame) {
+  const want = topLandmarks(decodeMesh(part.mesh).positions, frame); let have = topLandmarks(P, frame); if (!want || !have) return null;
+  const nV = P.length / 3, out = {};
+  // 1. size and place: cuff-to-cuff span, shoulders on the game top's shoulders
+  const s = Math.max(0.6, Math.min(1.6, want.span / have.span));
+  for (let i = 0; i < nV; i++) { const p = [P[i * 3], P[i * 3 + 1], P[i * 3 + 2]]; P.set(V.add(want.mid, V.scale(V.sub(p, have.mid), s)), i * 3); }
+  out.scale = +s.toFixed(3);
+  have = topLandmarks(P, frame); if (!have) return out;
+  // 2. each sleeve onto the arm: turned about its shoulder, stretched so the cuff lands on the game top's cuff
+  const ss = (a, b, x) => { const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); }, turned = [];
+  for (const k of ['L', 'R']) {
+    const h = have[k], w = want[k], R = R3.fromTo(h.d, w.d), k2 = Math.max(0.8, Math.min(1.3, w.len / (h.len || 1)));
+    const ang = Math.acos(Math.max(-1, Math.min(1, V.dot(h.d, w.d)))) * 180 / Math.PI, reach = Math.max(2.5 * h.rad, 0.06);
+    for (let i = 0; i < nV; i++) {
+      const p = [P[i * 3], P[i * 3 + 1], P[i * 3 + 2]], v = V.sub(p, h.S), t = V.dot(v, h.d); if (t < -0.02) continue;
+      const perp = V.len(V.sub(v, V.scale(h.d, t))); if (perp > reach * (t < 0.15 * h.len ? 1.4 : 1)) continue;   // (near the sleeve's line only)
+      const wt = ss(-0.02, 0.18 * h.len, t) * (1 - ss(reach * 0.8, reach * 1.2, perp)); if (wt <= 0) continue;
+      const along = V.scale(h.d, t * (k2 - 1)), q = V.add(w.S, R3.apply(R, V.add(v, along)));   // stretch along the sleeve, then turn it, about the (moved) shoulder
+      const q0 = V.add(p, V.sub(w.S, h.S));   // near the shoulder: just follow the shoulder
+      P.set(V.add(q0, V.scale(V.sub(q, q0), wt)), i * 3);
+      const nn = [N[i * 3], N[i * 3 + 1], N[i * 3 + 2]], m = R3.apply(R, nn); N.set(V.add(nn, V.scale(V.sub(m, nn), wt)), i * 3);
+    }
+    turned.push(Math.round(ang));
+  }
+  out.sleeves = turned;
+  return out;
+}
+/* ---- a top that stops above the pants: reach down to them, and stay joined ----
+   waistTop: the top edge of the pants (or shorts) your rider shows, as worn (length and moves included).
+   reachPants: a top whose hem is above that edge has its lower half stretched down to overlap the waistband by a few cm,
+   and widened where it would sit inside it. The hem band then takes its rigging from the pants (glue, in
+   transferWeights), so hem and waistband bend and twist together and no gap can open. */
+function waistTop(A, parts, lower) {
+  const id = lower === 'shorts' ? 'shorts' : 'pants', part = A.parts.find(p => p.id === id), sl = (parts || {})[id] || {};
+  if (!part || sl.mode === 'hide' || sl.mode === 'replace' || sl.mode === 'generated') return null;
+  let P = decodeMesh(part.mesh).positions;
+  if (sl.params && sl.params.len && LENGTH_FROM[id] && Math.abs(sl.params.len - 1) > 0.005) P = adjustLength({ positions: P }, LENGTH_FROM[id], sl.params.len).positions;
+  if (sl.xf && !isIdentityXf(sl.xf)) P = applyXf({ positions: P, normals: null }, sl.xf).positions;
+  let top = -Infinity; for (let i = 1; i < P.length; i += 3) top = Math.max(top, P[i]);
+  let xl = Infinity, xh = -Infinity, zl = Infinity, zh = -Infinity; for (let i = 0; i < P.length; i += 3) if (P[i + 1] > top - 0.03) { xl = Math.min(xl, P[i]); xh = Math.max(xh, P[i]); zl = Math.min(zl, P[i + 2]); zh = Math.max(zh, P[i + 2]); }
+  return { part, y: top, hx: (xh - xl) / 2, hz: (zh - zl) / 2 };
+}
+function reachPants(P, N, frame, waist) {
+  const lm = topLandmarks(P, frame); if (!lm) return null;
+  const n = P.length / 3, ys = []; for (let i = 0; i < n; i++) if (Math.abs(P[i * 3] - lm.cx) < lm.th * 1.3) ys.push(P[i * 3 + 1]);
+  if (ys.length < 10) return null; ys.sort((a, b) => a - b);
+  const hemY = ys[Math.floor(ys.length * 0.02)], target = waist.y - 0.04, sy = lm.mid[1], yZ = hemY + 0.55 * (sy - hemY);
+  if (hemY <= target + 0.005 || yZ <= target + 0.02) return null;
+  const k = Math.min(2.2, (yZ - target) / (yZ - hemY));
+  for (let i = 0; i < n; i++) { const y = P[i * 3 + 1]; if (y < yZ) P[i * 3 + 1] = yZ - (yZ - y) * k; }
+  // widen the lower part where it would sit inside the waistband
+  let xl = Infinity, xh = -Infinity, zl = Infinity, zh = -Infinity;
+  for (let i = 0; i < n; i++) if (P[i * 3 + 1] < target + 0.05 && Math.abs(P[i * 3] - lm.cx) < lm.th * 1.3) { xl = Math.min(xl, P[i * 3]); xh = Math.max(xh, P[i * 3]); zl = Math.min(zl, P[i * 3 + 2]); zh = Math.max(zh, P[i * 3 + 2]); }
+  const hcx = (xl + xh) / 2, hcz = (zl + zh) / 2, sx = Math.min(1.6, Math.max(1, (waist.hx + 0.015) / ((xh - xl) / 2 || 1))), sz = Math.min(1.6, Math.max(1, (waist.hz + 0.015) / ((zh - zl) / 2 || 1)));
+  for (let i = 0; i < n; i++) { const y = P[i * 3 + 1]; if (y >= yZ) continue; const b = Math.max(0, Math.min(1, (yZ - y) / (yZ - target)));
+    P[i * 3] = hcx + (P[i * 3] - hcx) * (1 + (sx - 1) * b); P[i * 3 + 2] = hcz + (P[i * 3 + 2] - hcz) * (1 + (sz - 1) * b); }
+  return { down: Math.round((hemY - target) * 100), wider: Math.round((Math.max(sx, sz) - 1) * 100) };
+}
+/* The long jobs are written as steps (function*): each yield says how far along it is (0 to 1), so the same code can run in one
+   go, in the worker, or a little at a time (see "long jobs" further down). Nothing about the result depends on which. */
+const drain = g => { for (;;) { const r = g.next(); if (r.done) return r.value; } };
+function* part01(g, from, to) { for (;;) { const r = g.next(); if (r.done) return r.value; yield from + (to - from) * r.value; } }   // (a job inside a job)
+const transferWeights = (...a) => drain(transferSteps(...a));
+function* transferSteps(A, part, P, tris, vNames, vW, opts = {}) {
+  const own = partSkin(A, part); if (!own) return false;
+  const nV = P.length / 3, equip = EQUIP_RE.test(part.name);
+  const body = equip || opts.ownOnly ? [] : riderParts(A).filter(p => p !== part).map(p => partSkin(A, p)).filter(Boolean);
+  const Gown = triGrid([own], 0.05), Gbody = body.length ? triGrid(body, 0.06) : null;
+  // weld points that share a spot (UV seams split them), so both sides of a seam get the same weights
+  const weld = new Int32Array(nV), spot = new Map();
+  for (let i = 0; i < nV; i++) { if (!(i & 4095)) yield 0.05 * i / nV; const k = Math.round(P[i * 3] * 2e4) + ',' + Math.round(P[i * 3 + 1] * 2e4) + ',' + Math.round(P[i * 3 + 2] * 2e4); if (!spot.has(k)) spot.set(k, i); weld[i] = spot.get(k); }
+  const W = new Array(nV).fill(null);
+  for (let i = 0; i < nV; i++) {
+    if (!(i & 127)) yield 0.05 + 0.6 * i / nV;
+    if (weld[i] !== i) continue; const p = [P[i * 3], P[i * 3 + 1], P[i * 3 + 2]];
+    const a = nearestOn(Gown, p), b = Gbody && (!a || a.d > 0.05) ? nearestOn(Gbody, p) : null;
+    W[i] = b && (!a || b.d + 0.03 < a.d) ? b.w : a ? a.w : new Map([['root', 1]]);
+  }
+  const glue = opts.glue && partSkin(A, opts.glue.part);
+  if (glue) {   // the hem band rides with the pants' waistband
+    const Gg = triGrid([glue], 0.05), y0 = opts.glue.y, ss = (a2, b2, x) => { const t = Math.max(0, Math.min(1, (x - a2) / (b2 - a2))); return t * t * (3 - 2 * t); };
+    for (let i = 0; i < nV; i++) {
+      if (!(i & 255)) yield 0.65 + 0.05 * i / nV;
+      if (weld[i] !== i) continue; const y = P[i * 3 + 1], g = ss(y0 + 0.10, y0 + 0.02, y); if (g <= 0) continue;
+      const q = nearestOn(Gg, [P[i * 3], P[i * 3 + 1], P[i * 3 + 2]]); if (!q) continue;
+      const m = new Map(); for (const [nm, w] of W[i]) m.set(nm, w * (1 - g)); for (const [nm, w] of q.w) m.set(nm, (m.get(nm) || 0) + w * g); W[i] = m;
+    }
+  }
+  // smooth over the model's surface
+  const nb = new Map(); const link = (x, y) => { x = weld[x]; y = weld[y]; if (x === y) return; let s = nb.get(x); if (!s) nb.set(x, (s = new Set())); s.add(y); };
+  for (let t = 0; t + 2 < tris.length; t += 3) { if (t % 6144 === 0) yield 0.7 + 0.08 * t / tris.length; link(tris[t], tris[t + 1]); link(tris[t + 1], tris[t]); link(tris[t + 1], tris[t + 2]); link(tris[t + 2], tris[t + 1]); link(tris[t + 2], tris[t]); link(tris[t], tris[t + 2]); }
+  const iters = opts.smooth === undefined ? 2 : opts.smooth;
+  for (let it = 0; it < iters; it++) {
+    const nw = W.slice(); let k = 0;
+    for (const [i, s] of nb) { if (!(k++ & 511)) yield 0.78 + 0.18 * (it + k / nb.size) / iters; const m = new Map(); for (const [n, w] of W[i]) m.set(n, w * 0.5); const f = 0.5 / s.size; for (const j of s) for (const [n, w] of W[j]) m.set(n, (m.get(n) || 0) + w * f); nw[i] = m; }
+    for (let i = 0; i < nV; i++) W[i] = nw[i];
+  }
+  for (let i = 0; i < nV; i++) {
+    if (!(i & 1023)) yield 0.96 + 0.04 * i / nV;
+    const top = [...W[weld[i]].entries()].sort((x, y) => y[1] - x[1]).slice(0, 4), sum = top.reduce((s2, e) => s2 + e[1], 0) || 1;
+    for (let k = 0; k < 4; k++) { vNames[i * 4 + k] = top[k] ? top[k][0] : null; vW[i * 4 + k] = top[k] ? top[k][1] / sum : 0; }
+  }
+  return true;
+}
+/* ---- equipment (skis, poles, boards): fit a model by its long side ----
+   The model and the game's part are each measured along their own axes (longest = length, thinnest = thickness).
+   A ski or board: its "up" is the side its ends curve toward, and its tip is the end that rises most. A pole: the
+   end that points up. The model is then turned onto the game part's axes, sized to its length and centred on it. */
+function eig3(C) {   // symmetric 3x3 (row-major) -> eigenvectors as columns, sorted by value (Jacobi)
+  const a = [[C[0], C[1], C[2]], [C[3], C[4], C[5]], [C[6], C[7], C[8]]], v = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  for (let sweep = 0; sweep < 30; sweep++) for (const [p, q] of [[0, 1], [0, 2], [1, 2]]) {
+    if (Math.abs(a[p][q]) < 1e-12) continue;
+    const th = (a[q][q] - a[p][p]) / (2 * a[p][q]), t = Math.sign(th || 1) / (Math.abs(th) + Math.sqrt(th * th + 1)), c = 1 / Math.sqrt(t * t + 1), s2 = t * c;
+    for (let k = 0; k < 3; k++) { const akp = a[k][p], akq = a[k][q]; a[k][p] = c * akp - s2 * akq; a[k][q] = s2 * akp + c * akq; }
+    for (let k = 0; k < 3; k++) { const apk = a[p][k], aqk = a[q][k]; a[p][k] = c * apk - s2 * aqk; a[q][k] = s2 * apk + c * aqk; }
+    for (let k = 0; k < 3; k++) { const vkp = v[k][p], vkq = v[k][q]; v[k][p] = c * vkp - s2 * vkq; v[k][q] = s2 * vkp + c * vkq; }
+  }
+  return [0, 1, 2].map(i => ({ val: a[i][i], vec: [v[0][i], v[1][i], v[2][i]] })).sort((x, y) => y.val - x.val);
+}
+function equipFrame(P, upHint, frontHint) {
+  const n = P.length / 3; let c = [0, 0, 0]; for (let i = 0; i < n; i++) c = V.add(c, [P[i * 3], P[i * 3 + 1], P[i * 3 + 2]]); c = V.scale(c, 1 / n);
+  const C = new Array(9).fill(0); for (let i = 0; i < n; i++) { const d = [P[i * 3] - c[0], P[i * 3 + 1] - c[1], P[i * 3 + 2] - c[2]]; for (let r = 0; r < 3; r++) for (let k = 0; k < 3; k++) C[r * 3 + k] += d[r] * d[k]; }
+  const E = eig3(C); let L = V.norm(E[0].vec), T = V.norm(E[2].vec);
+  const along = (ax, p) => ax[0] * p[0] + ax[1] * p[1] + ax[2] * p[2];
+  let lo = Infinity, hi = -Infinity; for (let i = 0; i < n; i++) { const t = along(L, [P[i * 3], P[i * 3 + 1], P[i * 3 + 2]]); lo = Math.min(lo, t); hi = Math.max(hi, t); }
+  const len = hi - lo || 1, rod = E[1].val < 4 * E[2].val;   // (a pole: no flat side)
+  if (rod) { if (upHint && V.dot(L, upHint) < 0) L = V.scale(L, -1); }
+  else {
+    const seg = (a, b) => { let s2 = 0, m = 0; for (let i = 0; i < n; i++) { const p = [P[i * 3], P[i * 3 + 1], P[i * 3 + 2]], u = (along(L, p) - lo) / len; if (u >= a && u <= b) { s2 += along(T, p); m++; } } return m ? s2 / m : 0; };
+    const mid = seg(0.35, 0.65), endA = seg(0, 0.12) - mid, endB = seg(0.88, 1) - mid, thick = Math.sqrt(Math.max(E[2].val, 0) / n);
+    if (Math.abs(endA + endB) > 0.2 * thick) { if (endA + endB < 0) T = V.scale(T, -1); }   // up: the way the ends curve…
+    else if (upHint && V.dot(T, upHint) < 0) T = V.scale(T, -1);                            // …or, flat: the way up points
+    // tip: the end that rises more, else the wider end; a true twin-tip points the way it faces (frontHint)
+    const W0 = V.cross(T, L), wid = (a, b) => { let lo2 = Infinity, hi2 = -Infinity; for (let i = 0; i < n; i++) { const p = [P[i * 3], P[i * 3 + 1], P[i * 3 + 2]], u = (along(L, p) - lo) / len; if (u < a || u > b) continue; const t = along(W0, p); lo2 = Math.min(lo2, t); hi2 = Math.max(hi2, t); } return hi2 - lo2; };
+    const rA = Math.abs(endA), rB = Math.abs(endB), wA = wid(0, 0.15), wB = wid(0.85, 1);
+    const tipAtA = rA > rB * 1.15 + 1e-4 ? true : rB > rA * 1.15 + 1e-4 ? false : wA > wB * 1.05 ? true : wB > wA * 1.05 ? false : null;
+    if (tipAtA === true || (tipAtA === null && frontHint && V.dot(L, frontHint) < 0)) L = V.scale(L, -1);
+  }
+  if (rod) { const x = Math.abs(L[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0]; T = V.norm(V.sub(x, V.scale(L, V.dot(x, L)))); }
+  const W = V.cross(T, L);
+  let mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity]; const ax = [L, T, W];
+  for (let i = 0; i < n; i++) for (let a = 0; a < 3; a++) { const v2 = along(ax[a], [P[i * 3], P[i * 3 + 1], P[i * 3 + 2]]); mn[a] = Math.min(mn[a], v2); mx[a] = Math.max(mx[a], v2); }
+  const ctr = V.add(V.add(V.scale(L, (mn[0] + mx[0]) / 2), V.scale(T, (mn[1] + mx[1]) / 2)), V.scale(W, (mn[2] + mx[2]) / 2));
+  return { L, T, W, len: mx[0] - mn[0] || 1, ctr, rod };
+}
+function fitEquip(A, part, P, N, joints, frame) {
+  const fr = riderFrame(A), orig = decodeMesh(part.mesh).positions, to = equipFrame(orig, frame.up, V.scale(fr.back, -1)), from = equipFrame(P, [0, 1, 0], [0, 0, 1]);   // (a model's front: glTF +z)
+  const R = R3.mul(R3.fromCols(to.L, to.T, to.W), R3.T(R3.fromCols(from.L, from.T, from.W))), s = to.len / from.len;
+  const xf = p => V.add(to.ctr, V.scale(R3.apply(R, V.sub(p, from.ctr)), s));
+  for (let i = 0; i < P.length / 3; i++) { P.set(xf([P[i * 3], P[i * 3 + 1], P[i * 3 + 2]]), i * 3); N.set(R3.apply(R, [N[i * 3], N[i * 3 + 1], N[i * 3 + 2]]), i * 3); }
+  joints.forEach(j => { j.pos = xf(j.pos); });
+  return { length: to.len };
+}
+// a short note on how an imported model was set up, with anything worth fixing in it
+function importReport(model, prep) {
+  const tris = model.groups.reduce((a, g) => a + g.indices.length / 3, 0), warn = [];
+  let uvAny = false; for (let i = 0; i < model.uvs.length; i++) if (model.uvs[i]) { uvAny = true; break; }
+  const rig = { template: 'rigged to the game\'s skeleton (its own rigging is used)', mapped: 'rigged with its own skeleton, matched to the rider\'s', transfer: 'rigging copied from the game\'s own part, so it bends like it', auto: 'rigged to the nearest bones' }[prep.rigMode] || prep.rigMode;
+  if (prep.armFix) warn.push('fitted to the rider\'s shoulders and arms' + (prep.armFix.sleeves && Math.max(...prep.armFix.sleeves) >= 8 ? ' (sleeves turned ' + prep.armFix.sleeves.join('° / ') + '°)' : ''));
+  if (prep.reach) warn.push('lengthened ' + prep.reach.down + ' cm to reach the pants' + (prep.reach.wider ? ' (' + prep.reach.wider + '% wider at the hem)' : ''));
+  if (prep.glued) warn.push('hem joined to the pants');
+  if (prep.equip) warn.push('fitted along its length');
+  if (!uvAny) warn.push('it has no texture coordinates, so textures can\'t show on it (one colour only)');
+  if (tris > 60000) warn.push(Math.round(tris / 1000) + 'k triangles: heavy, may slow the game on weaker computers');
+  if (prep.rigMode === 'template' && !prep.autoFit) { const P = model.positions; let lo = Infinity, hi = -Infinity; for (let i = 1; i < P.length; i += 3) { lo = Math.min(lo, P[i]); hi = Math.max(hi, P[i]); } if (hi - lo > 20) warn.push('it looks like it was made in centimetres (about ' + Math.round(hi - lo) + ' units tall): export in metres'); }
+  warn.push(...new Set(model.notes || []));
+  return { tris, rig, warn, line: Math.round(tris).toLocaleString() + ' triangles · ' + rig + (warn.length ? ' · ' + warn.join(' · ') : '') };
+}
+// left/right equipment share one model: a side with nothing of its own wears the other side's model
+const TWIN = { left_ski: 'right_ski', right_ski: 'left_ski', left_pole: 'right_pole', right_pole: 'left_pole' };
+function slotFor(parts, pid, skis) {
+  parts = parts || {}; let slot = parts[pid];
+  const own = slot && (slot.mode === 'replace' || slot.mode === 'hide' || slot.mode === 'generated'), tw = TWIN[pid] && parts[TWIN[pid]];
+  if (!own && tw && tw.mode === 'replace' && tw.model) slot = Object.assign({}, slot, { mode: 'replace', model: tw.model, extras: tw.extras, texture: tw.texture, cfg: tw.cfg, twin: TWIN[pid] });
+  if (skis && Object.keys(skis).length && /^(left|right)_ski$/.test(pid) && !(slot && (slot.mode === 'hide' || slot.mode === 'generated')))
+    slot = Object.assign({}, slot || { mode: 'original' }, { params: Object.assign({}, slot && slot.params, { ski: skis }) });
+  return slot;
+}
 /*
  * Prepare a part replacement. Returns {geo, rigMode, fitted (Unity-space positions), uvTransform}
  * cfg: {autoFit (bool|undefined), scale (1), yaw (deg), lift (fraction of height), mirror (bool)}
  */
-function prepareSlot(A, part, model, cfg = {}) {
+const prepareSlot = (...a) => drain(slotSteps(...a));
+function* slotSteps(A, part, model, cfg = {}) {
   const names = new Set(A.skel.keys());
   const nV = model.positions.length / 3;
   // glTF -> Unity: mirror X, flip winding, flip V
@@ -928,8 +1286,9 @@ function prepareSlot(A, part, model, cfg = {}) {
   const frame = targetFrame(A);
   // ---- orientation + fit
   const autoFit = cfg.autoFit === undefined ? rigMode !== 'template' : !!cfg.autoFit;
-  let R = R3.I();
-  if (autoFit) {
+  let R = R3.I(); const equip = autoFit && EQUIP_RE.test(part.name) && !/binding|reference|reverse/.test(part.name);
+  let equipInfo = null; if (equip) equipInfo = fitEquip(A, part, P, N, joints, frame);
+  if (autoFit && !equip) {
     let sUp = [0, 1, 0], sLat = [-1, 0, 0];
     if (rigMode === 'mapped') {
       const jp = t => { const j = joints.find(q => q.target === t); return j && j.pos; };
@@ -954,7 +1313,7 @@ function prepareSlot(A, part, model, cfg = {}) {
   // full-body slots (many bones) fit to the whole rider, others to the original part
   const fitTo = cfg.fitTo || (part.boneNames.length >= 30 ? 'rider' : 'part');
   const fitPositions = () => fitTo === 'rider' ? riderPositions(A) : decodeMesh(part.mesh).positions;
-  if (autoFit) {
+  if (autoFit && !equip) {
     const orig = fitPositions();
     const bt = boundsAlong(orig, frame), bs = boundsAlong(P, frame);
     const hS = bs.mx[1] - bs.mn[1] || 1, hT = bt.mx[1] - bt.mn[1] || 1;
@@ -971,13 +1330,21 @@ function prepareSlot(A, part, model, cfg = {}) {
   const xf = p => { const q = V.add(V.scale(p, s), t); return V.add(V.add(pivot, V.scale(V.sub(q, pivot), us)), lift); };
   for (let i = 0; i < nV; i++) P.set(xf([P[i * 3], P[i * 3 + 1], P[i * 3 + 2]]), i * 3);
   joints.forEach(j => { j.pos = xf(j.pos); });
+  // ---- arm pose: a top modelled with its arms angled down (A-pose) gets its sleeves swung out along the rider's arms
+  let armFix = null; yield 0.02;
+  if (rigMode === 'auto' && cfg.armFix !== false && part.boneNames.includes('left_shoulder') && part.boneNames.includes('right_shoulder')) armFix = fitTop(A, part, P, N, frame);
+  let reach = null; if (armFix && cfg.waist && cfg.reach !== false) reach = reachPants(P, N, frame, cfg.waist);
+  yield 0.04;
   // ---- weights -> skeleton bone names (per vertex up to 4)
   const vNames = new Array(nV * 4).fill(null), vW = new Float32Array(nV * 4);
   if (rigMode === 'template' || rigMode === 'mapped') {
     for (let i = 0; i < nV * 4; i++) { const ji = model.jn[i]; if (ji < 0 || model.jw[i] <= 0) continue; vNames[i] = resolveJoint(ji) || 'root'; vW[i] = model.jw[i]; }
     if (rigMode === 'mapped') retarget(A, joints, P, N, model);
   } else {
-    autoRig(A, part, P, vNames, vW);
+    // unrigged (or rigged to a skeleton we can't match): copy the rigging of the game part it replaces
+    const tris = []; for (const g of model.groups) for (let t = 0; t + 2 < g.indices.length; t += 3) tris.push(g.indices[t], g.indices[t + 1], g.indices[t + 2]);
+    if (cfg.rig !== 'bones' && (yield* part01(transferSteps(A, part, P, tris, vNames, vW, { glue: armFix && cfg.waist && cfg.reach !== false ? cfg.waist : null }), 0.04, 0.92))) rigMode = 'transfer';
+    else yield* part01(autoRigSteps(A, part, P, vNames, vW), 0.04, 0.92);
   }
   // ---- restrict to this part's bone list
   const idxOf = new Map(part.boneNames.map((n, i) => [n, i]));
@@ -985,6 +1352,7 @@ function prepareSlot(A, part, model, cfg = {}) {
   const toIdx = (name) => { for (let n = name; n; n = A.skel.get(n) && A.skel.get(n).parent) if (idxOf.has(n)) return idxOf.get(n); return fallback; };
   const J = new Float32Array(nV * 4), W = new Float32Array(nV * 4);
   for (let i = 0; i < nV; i++) {
+    if (!(i & 1023)) yield 0.92 + 0.08 * i / nV;
     const acc = new Map();
     for (let k = 0; k < 4; k++) { const nm = vNames[i * 4 + k]; if (!nm || vW[i * 4 + k] <= 0) continue; const b = toIdx(nm); acc.set(b, (acc.get(b) || 0) + vW[i * 4 + k]); }
     if (!acc.size) acc.set(fallback, 1);
@@ -995,7 +1363,7 @@ function prepareSlot(A, part, model, cfg = {}) {
   // ---- groups: one per material (winding flipped)
   const groups = model.groups.map(g => { const a = new Uint32Array(g.indices.length); for (let i = 0; i + 2 < a.length; i += 3) { a[i] = g.indices[i]; a[i + 1] = g.indices[i + 2]; a[i + 2] = g.indices[i + 1]; } return { mat: g.mat, indices: a }; });
   const Nf = new Float32Array(nV * 3); for (let i = 0; i < nV; i++) { const n = V.norm([N[i * 3], N[i * 3 + 1], N[i * 3 + 2]]); Nf.set(n, i * 3); }
-  return { geo: { positions: Float32Array.from(P), normals: Nf, uvs: UV, joints: J, weights: W, groups: groups.map(g => g.indices) }, groups, rigMode, autoFit, frame };
+  return { geo: { positions: Float32Array.from(P), normals: Nf, uvs: UV, joints: J, weights: W, groups: groups.map(g => g.indices) }, groups, rigMode, autoFit, frame, armFix, equip: equipInfo, reach, glued: !!(armFix && cfg.waist && cfg.reach !== false) };
 }
 // Re-pose a mapped skeleton (e.g. Mixamo A-pose) into the Shredsauce rest pose (T-pose)
 function retarget(A, joints, P, N, model) {
@@ -1034,7 +1402,7 @@ function retarget(A, joints, P, N, model) {
   }
 }
 // Static model: weight each vertex to the nearest bone segment(s)
-function autoRig(A, part, P, vNames, vW) {
+function* autoRigSteps(A, part, P, vNames, vW) {
   const segs = [];
   for (const b of A.skel.values()) {
     if (/pole|tech|binding|ski|snowboard|scooter|heelpiece/.test(b.name)) continue;
@@ -1050,6 +1418,7 @@ function autoRig(A, part, P, vNames, vW) {
   }
   const nV = P.length / 3;
   for (let i = 0; i < nV; i++) {
+    if (!(i & 255)) yield i / nV;
     const x = [P[i * 3], P[i * 3 + 1], P[i * 3 + 2]]; const best = new Map();
     for (const s of segs) {
       const ab = V.sub(s.b, s.a), l2 = V.dot(ab, ab); let tt = l2 > 0 ? V.dot(V.sub(x, s.a), ab) / l2 : 0; tt = Math.max(0, Math.min(1, tt));
@@ -1073,12 +1442,23 @@ async function decodeImage(bytes, mime) {
 const pow2 = (n, max) => { let p = 1; while (p < n && p < max) p *= 2; return p; };
 /* ---- texture packing: several images/colors into one texture, remapping UVs ---- */
 // entry: {src: ImageBitmap|OffscreenCanvas|null, color:[r,g,b,a], verts:Set<int>}
+// a picture with a colour over it, as Blender (and glTF) mean it: the picture is turned into real light, multiplied, and turned back.
+// See-through spots show the colour itself. Kept with the entry: a repeating picture is drawn many times
+const toLight = c => c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4), fromLight = c => c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+function tinted(e, col) {
+  if (e._tint) return e._tint;
+  const k = Math.min(1, 2048 / Math.max(e.src.width, e.src.height)), w = Math.max(1, Math.round(e.src.width * k)), h = Math.max(1, Math.round(e.src.height * k));
+  const cv = new OffscreenCanvas(w, h), g = cv.getContext('2d', { willReadFrequently: true }); g.drawImage(e.src, 0, 0, w, h);
+  const id = g.getImageData(0, 0, w, h), d = id.data, f = [0, 1, 2].map(i => Math.max(0, Math.min(1, +col[i] || 0)));
+  const [R, G, B] = f.map(c => Uint8Array.from({ length: 256 }, (_, v) => Math.round(fromLight(toLight(v / 255) * c) * 255)));
+  for (let i = 0; i < d.length; i += 4) { d[i] = R[d[i]]; d[i + 1] = G[d[i + 1]]; d[i + 2] = B[d[i + 2]]; }
+  g.putImageData(id, 0, 0); g.globalCompositeOperation = 'destination-over'; g.fillStyle = `rgb(${f.map(c => Math.round(fromLight(c) * 255))})`; g.fillRect(0, 0, w, h);
+  Object.defineProperty(e, '_tint', { value: cv, configurable: true }); return cv;   // (not copied along when an entry is copied with another picture)
+}
 function drawEntry(ctx, e, x, y, w, h) {
   const col = e.color || [1, 1, 1, 1];
-  if (e.src) {
-    ctx.drawImage(e.src, x, y, w, h);
-    if (col.slice(0, 3).some(c => c < 0.999)) { ctx.globalCompositeOperation = 'multiply'; ctx.fillStyle = `rgb(${col[0] * 255},${col[1] * 255},${col[2] * 255})`; ctx.fillRect(x, y, w, h); ctx.globalCompositeOperation = 'source-over'; }
-  } else { ctx.fillStyle = `rgb(${Math.round(Math.pow(col[0], 1 / 2.2) * 255)},${Math.round(Math.pow(col[1], 1 / 2.2) * 255)},${Math.round(Math.pow(col[2], 1 / 2.2) * 255)})`; ctx.fillRect(x, y, w, h); }
+  if (e.src) ctx.drawImage(col.slice(0, 3).some(c => c < 0.999) ? tinted(e, col) : e.src, x, y, w, h);
+  else { ctx.fillStyle = `rgb(${Math.round(Math.pow(col[0], 1 / 2.2) * 255)},${Math.round(Math.pow(col[1], 1 / 2.2) * 255)},${Math.round(Math.pow(col[2], 1 / 2.2) * 255)})`; ctx.fillRect(x, y, w, h); }
 }
 // uvs are Unity-space (v up); canvas is top-down
 function packAtlas(entries, uvs) {
@@ -1087,17 +1467,25 @@ function packAtlas(entries, uvs) {
     const cv = new OffscreenCanvas(n, n); drawEntry(cv.getContext('2d'), e, 0, 0, n, n); cv.rects = [{ x: 0, y: 0, w: n, h: n }]; return cv;
   }
   const grid = Math.ceil(Math.sqrt(entries.length));
-  const nat = Math.max(...entries.map(e => e.src ? Math.max(e.src.width, e.src.height) : 64));
+  // a texture spot outside 0..1 means the picture repeats: shift it back, and draw the picture as often as the model repeats it (up to 8 times)
+  const rep = entries.map(e => {
+    let u0 = 0, v0 = 0, nu = 1, nv = 1; if (!e.src || e.original) return [0, 0, 1, 1];
+    let a = Infinity, b = -Infinity, c = Infinity, d = -Infinity; for (const vi of e.verts) { const u = uvs[vi * 2], v = 1 - uvs[vi * 2 + 1]; if (u < a) a = u; if (u > b) b = u; if (v < c) c = v; if (v > d) d = v; }
+    if (a < -0.01 || b > 1.01) { u0 = Math.floor(a + 1e-3); nu = Math.max(1, Math.min(8, Math.ceil(b - 1e-3) - u0)); } if (c < -0.01 || d > 1.01) { v0 = Math.floor(c + 1e-3); nv = Math.max(1, Math.min(8, Math.ceil(d - 1e-3) - v0)); }
+    return [u0, v0, nu, nv].every(Number.isFinite) ? [u0, v0, nu, nv] : [0, 0, 1, 1];
+  });
+  const nat = Math.max(...entries.map((e, i) => e.src ? Math.max(e.src.width * rep[i][2], e.src.height * rep[i][3]) : 64));   // (room for the repeats, or they'd come out blurry)
   const size = Math.min(2048, pow2(pow2(nat, 1024) * grid, 2048)), cell = size / grid, pad = 2;
   const cv = new OffscreenCanvas(size, size), ctx = cv.getContext('2d');
   ctx.fillStyle = '#bbbbbb'; ctx.fillRect(0, 0, size, size);
   cv.rects = [];
   entries.forEach((e, ci) => {
     const cx = (ci % grid) * cell, cy = Math.floor(ci / grid) * cell;
-    drawEntry(ctx, e, cx, cy, cell, cell);
+    const [u0, v0, nu, nv] = rep[ci];
+    for (let i = 0; i < nu; i++) for (let j = 0; j < nv; j++) drawEntry(ctx, e, cx + i * cell / nu, cy + j * cell / nv, cell / nu, cell / nv);
     cv.rects.push({ x: cx + pad, y: cy + pad, w: cell - 2 * pad, h: cell - 2 * pad });
     for (const vi of e.verts) {
-      const u = Math.min(1, Math.max(0, uvs[vi * 2])), vt = Math.min(1, Math.max(0, 1 - uvs[vi * 2 + 1]));
+      const u = Math.min(1, Math.max(0, (uvs[vi * 2] - u0) / nu)), vt = Math.min(1, Math.max(0, (1 - uvs[vi * 2 + 1] - v0) / nv));
       uvs[vi * 2] = (cx + pad + u * (cell - 2 * pad)) / size; uvs[vi * 2 + 1] = 1 - (cy + pad + vt * (cell - 2 * pad)) / size;
     }
   });
@@ -1116,7 +1504,7 @@ async function modelEntries(model, groups, offset = 0) {
         if (!(mt.image in bitmaps)) {
           const im = model.images[mt.image];
           if (decoded.has(im)) bitmaps[mt.image] = decoded.get(im);
-          else { try { bitmaps[mt.image] = await decodeImage(im.bytes, im.mime); } catch (e) { bitmaps[mt.image] = null; } decoded.set(im, bitmaps[mt.image]); }
+          else { try { bitmaps[mt.image] = await decodeImage(im.bytes, im.mime); } catch (e) { bitmaps[mt.image] = null; (model.notes = model.notes || []).push('one of its textures couldn\'t be read: save it as PNG or JPG'); } decoded.set(im, bitmaps[mt.image]); }
         }
         src = bitmaps[mt.image];
       }
@@ -1127,7 +1515,7 @@ async function modelEntries(model, groups, offset = 0) {
   return [...byKey.values()];
 }
 async function imageFileToCanvas(bytes, mime) {
-  const bm = await decodeImage(bytes, mime); const w = pow2(bm.width, 2048), h = pow2(bm.height, 2048);
+  const bm = await decodeImage(bytes, mime).catch(e => { throw e && e.name === 'InvalidStateError' ? new Error('that picture can\'t be read, save it as PNG or JPG') : e; }); const w = pow2(bm.width, 2048), h = pow2(bm.height, 2048);
   const cv = new OffscreenCanvas(w, h); cv.getContext('2d').drawImage(bm, 0, 0, w, h); return cv;
 }
 function texToCanvas(t) {
@@ -1175,7 +1563,8 @@ function boneIndexFor(A, part, name) {
  * acc: {bone:'back'|'head'|'left_hand'|'right_hand'|'hips', cfg:{size, up, out, side (meters), yaw, pitch (deg)}}
  * Returns Unity-space geometry rigidly skinned to the chosen bone of `host`.
  */
-function prepareAccessory(A, host, model, acc) {
+const prepareAccessory = (...a) => drain(accSteps(...a));
+function* accSteps(A, host, model, acc) {
   const where = ACC_BONES[acc.bone] ? acc.bone : 'back', cfg = acc.cfg || {}, fr = riderFrame(A);
   const nV = model.positions.length / 3;
   const P = new Float64Array(nV * 3), N = new Float64Array(nV * 3), UV = new Float32Array(nV * 2);
@@ -1218,6 +1607,17 @@ function prepareAccessory(A, host, model, acc) {
   for (let i = 0; i < nV; i++) { P[i * 3] += t[0]; P[i * 3 + 1] += t[1]; P[i * 3 + 2] += t[2]; }
   const bi = boneIndexFor(A, host, boneName);
   const J = new Float32Array(nV * 4), W = new Float32Array(nV * 4); for (let i = 0; i < nV; i++) { J[i * 4] = bi; W[i * 4] = 1; }
+  if (acc.follow) {   // follow the body: each point bends with the closest spot on the rider (knee pads, armbands, harnesses)
+    const tris = []; for (const g of model.groups) for (let t = 0; t + 2 < g.indices.length; t += 3) tris.push(g.indices[t], g.indices[t + 1], g.indices[t + 2]);
+    const vNames = new Array(nV * 4).fill(null), vW = new Float32Array(nV * 4);
+    const at = acc.xf && !isIdentityXf(acc.xf) ? applyXf({ positions: Float32Array.from(P), normals: null }, acc.xf).positions : P;   // (where you moved it to)
+    if (yield* part01(transferSteps(A, host, at, tris, vNames, vW, { smooth: 3 }), 0.05, 0.92)) for (let i = 0; i < nV; i++) {
+      if (!(i & 1023)) yield 0.92 + 0.08 * i / nV;
+      const m = new Map(); for (let k = 0; k < 4; k++) if (vNames[i * 4 + k] && vW[i * 4 + k] > 0) { const b2 = boneIndexFor(A, host, vNames[i * 4 + k]); m.set(b2, (m.get(b2) || 0) + vW[i * 4 + k]); }
+      const top = [...m.entries()].sort((x, y) => y[1] - x[1]).slice(0, 4), sum = top.reduce((a2, e) => a2 + e[1], 0) || 1;
+      for (let k = 0; k < 4; k++) { J[i * 4 + k] = top[k] ? top[k][0] : 0; W[i * 4 + k] = top[k] ? top[k][1] / sum : 0; }
+    }
+  }
   const Nf = new Float32Array(nV * 3); for (let i = 0; i < nV; i++) Nf.set(V.norm([N[i * 3], N[i * 3 + 1], N[i * 3 + 2]]), i * 3);
   const groups = model.groups.map(g => { const a = new Uint32Array(g.indices.length); for (let i = 0; i + 2 < a.length; i += 3) { a[i] = g.indices[i]; a[i + 1] = g.indices[i + 2]; a[i + 2] = g.indices[i + 1]; } return { mat: g.mat, indices: a }; });
   return { positions: Float32Array.from(P), normals: Nf, uvs: UV, joints: J, weights: W, groups, bone: boneName };
@@ -1234,6 +1634,123 @@ function smrWithBigBounds(part) {
   for (let k = 0; k < 3; k++) dv.setFloat32(off + 12 + k * 4, Math.max(dv.getFloat32(off + 12 + k * 4, part.sf.le), 2.5), part.sf.le);
   return b;
 }
+
+/* =========================================================== long jobs, off the page
+   Fitting a detailed model (looking up the nearest bit of the rider for every point) takes seconds. It runs in a worker: a
+   second thread, started with this same code, so the page and the game keep moving. Where a worker can't start, the same
+   steps run here a few milliseconds at a time. Same code, same numbers, same result either way. */
+const BIG = 300000;     // triangles: from here on it's worth asking first
+const HEAVY = 3000;     // points: a smaller model is done on the spot
+const inside = !window.document, NativeWorker = window.Worker, STALE = new Error('changed meanwhile'), NOWORKER = new Error('no worker');
+// a breather for the page (not a timer: those slow down to once a second in a hidden tab)
+const breath = () => new Promise(r => { const c = new window.MessageChannel(); c.port1.onmessage = () => { c.port1.close(); r(); }; c.port2.postMessage(0); });
+async function sliced(g, ms, tell, stale) {
+  for (let t = performance.now(); ;) {
+    const r = g.next(); if (r.done) return r.value; if (performance.now() - t < ms) continue;
+    if (tell) tell(r.value); await breath(); if (stale && stale()) { g.return(); throw STALE; } t = performance.now();
+  }
+}
+const STEPS = {
+  slot: (A, q) => slotSteps(A, q.part, q.model, q.cfg),
+  acc: (A, q) => accSteps(A, q.part, q.model, q.acc),
+  belt: (A, q) => beltSteps(A, q.part, q.model, q.acc, q.waist),
+};
+const buffersOf = r => { const s = new Set(), go = (x, d) => { if (!x || typeof x !== 'object' || d > 4) return; if (ArrayBuffer.isView(x)) s.add(x.buffer); else for (const v of x instanceof Map || x instanceof Set ? x.values() : Object.values(x)) go(v, d + 1); }; go(r, 0); return [...s]; };
+/* ---- the page's side ---- */
+let wk = null, wkOff = false, wkRest = 0, jobN = 0, riderN = 0; const jobs = new Map();
+function endWorker(why) {
+  const w = wk; wk = null; clearTimeout(wkRest); if (w) w.then(x => x && x.terminate());
+  for (const j of [...jobs.values()]) j.no(why || NOWORKER); jobs.clear();
+}
+function worker() {   // a running worker, or null
+  if (wkOff || inside || !NativeWorker) return Promise.resolve(null);
+  return wk || (wk = new Promise(ok => {
+    let w = null, t = 0, url = '';
+    const no = off => { clearTimeout(t); if (url) URL.revokeObjectURL(url); if (off && !wkOff) { wkOff = true; console.info('[ReSauce] no background worker here: fitting in small steps instead'); } if (w) w.terminate(); ok(null); endWorker(); };
+    try {
+      url = URL.createObjectURL(new Blob(['self.window = self; (' + ssmCore + ')(self);'], { type: 'text/javascript' })); w = new NativeWorker(url);
+      w.riders = new WeakMap(); w.onerror = e => { if (e.preventDefault) e.preventDefault(); no(true); };
+      w.onmessage = ({ data: d }) => {
+        if (d.ready) { clearTimeout(t); URL.revokeObjectURL(url); url = ''; return ok(w); }
+        if (d.warn) return console.warn(...d.warn);
+        const j = jobs.get(d.id); if (!j) return;
+        if (d.p !== undefined) { if (j.stale && j.stale()) { jobs.delete(d.id); w.postMessage({ stop: d.id }); j.no(STALE); } else if (j.tell) j.tell(d.p); return; }
+        jobs.delete(d.id); if (!jobs.size) { clearTimeout(wkRest); wkRest = setTimeout(() => { if (!jobs.size) endWorker(); }, 45000); }   // (its memory goes back when it has nothing to do)
+        if (d.err) { const e = new Error(d.err.message); if (d.err.name !== 'Error') e.name = d.err.name; j.no(e); } else j.ok(d.r);
+      };
+      t = setTimeout(() => no(false), 10000);   // (a very busy moment, like the game starting: do without this time)
+    } catch (e) { no(true); }
+  }));
+}
+// what the fitting reads of the rider: names, bones and meshes, not the whole game file
+const riderOnly = A => ({ skel: A.skel, parts: A.parts.map(({ name, id, boneNames, mesh: m }) => ({ name, id, boneNames, mesh: { name: m.name, vertexCount: m.vertexCount, channels: m.channels, vertexData: m.vertexData, bindPoses: m.bindPoses, indexFormat: m.indexFormat, indexBuffer: m.indexBuffer, subMeshes: m.subMeshes } })) });
+async function away(op, A, q, move, tell, stale) {
+  const w = await worker(); if (!w) throw NOWORKER; clearTimeout(wkRest);
+  const id = ++jobN, d = { id, op, q }; if (A) { d.a = w.riders.get(A); if (!d.a) { w.riders.set(A, d.a = ++riderN); d.A = riderOnly(A); } }
+  return new Promise((ok, no) => { jobs.set(id, { ok, no, tell, stale }); try { w.postMessage(d, move || []); } catch (e) { jobs.delete(id); if (A) w.riders.delete(A); no(NOWORKER); } });
+}
+const shape = m => ({ positions: m.positions, normals: m.normals, uvs: m.uvs, jn: m.jn, jw: m.jw, groups: m.groups, joints: m.joints, skinned: m.skinned });
+const withWaist = (o, f) => o && o.waist ? Object.assign({}, o, { waist: f(o.waist) }) : o;
+const packWaist = w => ({ part: w.part.id, y: w.y, hx: w.hx, hz: w.hz, geo: w.geo && { positions: w.geo.positions, joints: w.geo.joints, weights: w.geo.weights, groups: w.geo.groups } });
+// fit a model: on the spot when it's small, else in the worker. log('Fitting the hoodie… 40%'); stale() true: the settings changed, stop (throws STALE)
+async function fit(op, A, q, what, log, stale) {
+  if (q.model.positions.length / 3 < HEAVY) return drain(STEPS[op](A, q));
+  let last = -5; const tell = f => { const p = Math.min(99, Math.floor(f * 100)); if (p >= last + 5) { last = p; log('Fitting ' + what + '… ' + p + '%'); } }; tell(0);
+  try { return await away(op, A, Object.assign({}, withWaist(q, packWaist), { part: q.part.id, model: shape(q.model), cfg: withWaist(q.cfg, packWaist) }), null, tell, stale); }
+  catch (e) { if (e !== NOWORKER) throw e; }
+  return sliced(STEPS[op](A, q), 10, tell, stale);
+}
+/* ---- the worker's side ---- */
+if (inside) {
+  const riders = new Map(), stopped = new Set(); console.warn = (...a) => window.postMessage({ warn: a.map(x => x && x.message ? x.message : String(x)) });
+  window.onmessage = async ({ data: d }) => {
+    if (d.stop) { stopped.add(d.stop); return; }
+    try {
+      if (d.A) riders.set(d.a, d.A);
+      const A = riders.get(d.a), part = id => A.parts.find(p => p.id === id), q = d.q, back = w => Object.assign({}, w, { part: part(w.part) }); let r;
+      if (d.op === 'load') { r = await loadHere(q.name, q.data, q.extras); for (const m of r.materials) delete m.uv; }   // (a function: only needed while reading)
+      else if (d.op === 'clip') r = findClip(q.data, q.name);
+      else r = await sliced(STEPS[d.op](A, Object.assign({}, withWaist(q, back), { part: part(q.part), cfg: withWaist(q.cfg, back) })), 60, p => window.postMessage({ id: d.id, p }), () => stopped.delete(d.id));
+      window.postMessage({ id: d.id, r }, buffersOf(r));
+    } catch (e) { if (e !== STALE) window.postMessage({ id: d.id, err: { message: String(e && e.message || e), name: e && e.name || 'Error' } }); }
+  };
+  window.postMessage({ ready: true });
+}
+// how many triangles a model file has, from its table of contents: quick, before anything is read or fitted. 0: can't tell
+function triangles(name, data) {
+  try {
+    const u8 = new Uint8Array(data), dv = new DataView(u8.buffer); let json = null, n = 0;
+    if (/\.obj$/i.test(name)) {
+      for (let i = 0; i < u8.length; i++) {   // lines "f a b c d…": corners minus two
+        while (u8[i] === 32 || u8[i] === 9 || u8[i] === 13) i++;
+        if (u8[i] === 102 && (u8[i + 1] === 32 || u8[i + 1] === 9)) { let c = 0, gap = true; for (i++; i < u8.length && u8[i] !== 10; i++) { const s = u8[i] === 32 || u8[i] === 9 || u8[i] === 13; if (!s && gap) c++; gap = s; } if (c > 2) n += c - 2; }
+        else while (i < u8.length && u8[i] !== 10) i++;
+      }
+      return n;
+    }
+    if (dv.getUint32(0, true) === 0x46546C67) json = JSON.parse(TD.decode(u8.subarray(20, 20 + dv.getUint32(12, true)))); else if (/\.gltf$/i.test(name) || u8[0] === 0x7b) json = JSON.parse(TD.decode(u8));
+    const of = (json.meshes || []).map(m => m.primitives.reduce((a, p) => { const k = json.accessors[p.indices !== undefined ? p.indices : p.attributes.POSITION].count, mode = p.mode === undefined ? 4 : p.mode; return a + (mode === 4 ? Math.floor(k / 3) : mode > 4 ? Math.max(0, k - 2) : 0); }, 0));
+    for (const nd of json.nodes || []) if (nd.mesh !== undefined) n += of[nd.mesh] || 0;
+    return n;
+  } catch (e) { return 0; }
+}
+// the same for the files you picked or dropped (the model among them)
+async function trianglesOf(files) { const f = [...files].find(x => MODEL_EXT.test(x.name)); return f ? triangles(f.name, f.data || await f.arrayBuffer()) : 0; }
+// one of the game's recordings by name, as a playable file (a copy), or null if this version of the game has none by that name
+function findClip(data, name) {
+  const files = readWebData(data), b = readBundle(files.find(f => f.name === 'data.unity3d').data), res = {}; for (const f of files) res[f.name] = f.data; for (const n of b.nodes) if (!(n.name in res)) res[n.name] = n.data;
+  for (const n of b.nodes) {
+    let sf; try { sf = readSF(n.data, n.name); } catch (e) { continue; }
+    for (const o of sf.objs) {
+      if (o.classId !== 83 || objName(sf, o) !== name) continue;
+      const u = sf.u8.subarray(o.start, o.start + o.size), dv = new DataView(u.buffer, u.byteOffset, u.length), nl = dv.getInt32(0, true);
+      for (let p = (4 + nl + 3) & ~3; p < u.length - 8; p += 4) { const l = dv.getInt32(p, true); if (!(l > 5 && l < 120 && p + 4 + l <= u.length)) continue; const src = TD.decode(u.subarray(p + 4, p + 4 + l)); if (!/\.resource$/.test(src)) continue;
+        const q = (p + 4 + l + 3) & ~3, off = Number(dv.getBigUint64(q, true)), size = Number(dv.getBigUint64(q + 8, true)), key = Object.keys(res).find(k => src.endsWith(k)); return key ? res[key].slice(off, off + size) : null; }
+    }
+  }
+  return null;
+}
+async function clip(data, name) { const u = new Uint8Array(data); await worker(); try { return await away('clip', null, { data: u, name }, wk ? [u.buffer] : []); } catch (e) { if (e !== NOWORKER || !u.length) throw e; } await breath(); return findClip(u, name); }
 
 /* =========================================================== apply a recipe */
 /*
@@ -1278,8 +1795,27 @@ function isIdentityXf(xf) {
   const t = xf.t || [0, 0, 0], r = xf.r || [0, 0, 0], s = xf.s === undefined ? 1 : xf.s;
   return Math.abs(s - 1) < 1e-4 && t.every(v => Math.abs(v) < 1e-5) && r.every(v => Math.abs(v) < 1e-3);
 }
+/* Gloves are one mesh with a hand far out on each side. Sized or turned round the middle of the pair they slide along the arms, and
+   the finger bones then bend the wrong bits. So each hand gets its own centre, and turns mirror each other.
+   { neg, pos }: the middle of the hand on the -x and +x side, or null when it isn't two separate hands. */
+function pairPivots(P) {
+  const near = [Infinity, Infinity]; for (let i = 0; i < P.length; i += 3) { const k = P[i] < 0 ? 0 : 1; near[k] = Math.min(near[k], Math.abs(P[i])); }
+  if (!(Math.min(...near) > 0.3) || !isFinite(near[0] + near[1])) return null;
+  const sum = [[0, 0, 0, 0], [0, 0, 0, 0]]; for (let i = 0; i < P.length; i += 3) { const o = sum[P[i] < 0 ? 0 : 1]; for (let a = 0; a < 3; a++) o[a] += P[i + a]; o[3]++; }
+  const at = sum.map(o => [o[0] / o[3], o[1] / o[3], o[2] / o[3]]);
+  return { neg: at[0], pos: at[1] };
+}
+const mirrorR = R => R.map((v, i) => (i === 1 || i === 2 || i === 3 || i === 6 ? -v : v));   // (the same turn, seen in a mirror)
 function applyXf(geo, xf) {
   if (!geo || isIdentityXf(xf)) return geo;
+  if (geo.pair) {
+    const P = geo.positions, N = geo.normals, s = xf.s === undefined ? 1 : xf.s, t = xf.t || [0, 0, 0], R1 = xfRotation(xf.r), R0 = mirrorR(R1), P2 = new Float32Array(P.length), N2 = new Float32Array(P.length);
+    for (let i = 0; i < P.length; i += 3) {
+      const l = P[i] < 0, pv = l ? geo.pair.neg : geo.pair.pos, R = l ? R0 : R1, q = R3.apply(R, [(P[i] - pv[0]) * s, (P[i + 1] - pv[1]) * s, (P[i + 2] - pv[2]) * s]);
+      for (let a = 0; a < 3; a++) P2[i + a] = pv[a] + t[a] + q[a]; if (N) N2.set(R3.apply(R, [N[i], N[i + 1], N[i + 2]]), i);
+    }
+    return Object.assign({}, geo, { positions: P2, normals: N ? N2 : N });
+  }
   const P = geo.positions, N = geo.normals, n = P.length / 3, pv = geo.pivot || xfPivot(P), R = xfRotation(xf.r), s = xf.s === undefined ? 1 : xf.s, t = xf.t || [0, 0, 0];
   const P2 = new Float32Array(P.length), N2 = new Float32Array(P.length);
   for (let i = 0; i < n; i++) {
@@ -1290,19 +1826,36 @@ function applyXf(geo, xf) {
   return Object.assign({}, geo, { positions: P2, normals: N ? N2 : N });
 }
 const shiftEntries = (es, off) => es.map(e => Object.assign({}, e, { verts: new Set([...e.verts].map(i => i + off)) }));
+// what a part or item is made from: a change while it's being fitted starts it over, so old settings can never win
+const madeFrom = s => s ? JSON.stringify([s.mode, s.model, s.extras, s.texture, s.item, s.cfg, s.params, s.lower, s.bone, s.follow, s.wrap, s.belt, s.follow ? s.xf : 0]) : '';
+async function newest(s, make) { for (;;) { const was = madeFrom(s); try { return await make(() => madeFrom(s) !== was); } catch (e) { if (e !== STALE) throw e; } } }
+const SAY = { tshirt: 'T-shirt', body_head: 'head', body_hands: 'hands', beaniteWithDreads: 'beanie' };
+const sayPart = p => 'the ' + (p.boneNames.length >= 30 && /^body/.test(p.id) ? 'rider' : SAY[p.id] || p.id.replace(/_/g, ' '));
 // Geometry (before the editor transform) + texture entries for one rider part. geo is null when the part is hidden.
-async function buildSlotGeo(A, part, slot, getFile, log = () => {}) {
+const buildSlotGeo = (A, part, slot, getFile, log = () => {}, parts = null) => { const was = slot && slot.mode; return newest(slot, stale => slotGeo(A, part, slot && slot.mode === 'hide' && was !== 'hide' ? null : slot, getFile, log, parts, stale)); };   // (hidden meanwhile: the game's own shape will do)
+async function slotGeo(A, part, slot, getFile, log, parts, stale) {
   const pid = part.id;
-  let geo = null; const entries = [], info = [];
+  let geo = null, prepInfo = null; const entries = [], info = [];
   const look = partTexture(A, part), texT = look && look.tex;
   if (slot && slot.mode === 'replace' && slot.model) {
     log('Converting ' + pid + '…');
     const model = await loadFromStore(getFile, slot.model, slot.extras);
-    const prep = prepareSlot(A, part, model, slot.cfg || {});
+    const tops = part.boneNames.includes('left_shoulder') && part.boneNames.includes('right_shoulder') && !part.boneNames.includes('left_knee');
+    const waist = tops && parts ? waistTop(A, parts, slot.lower) : null;   // (a top reaches down to the pants you show)
+    const prep = await fit('slot', A, { part, model, cfg: Object.assign({}, slot.cfg || {}, waist ? { waist } : {}) }, sayPart(part), log, stale);
     geo = prep.geo;
+
+    geo = prep.geo;
+    let groups = prep.groups;
+    const ski = slot.params && slot.params.ski;
+    if (ski && /^(left|right)_ski$/.test(pid)) {   // your ski-shape settings bend your own ski model too
+      try { const g2 = shapeSki(geo, ski); groups = g2.groups.map((ix, i) => ({ mat: prep.groups[i] ? prep.groups[i].mat : 0, indices: ix.indices || ix })); geo = g2; info.push('ski shape'); } catch (e) { /* not ski-shaped enough to bend */ }
+    }
     if (slot.texture) { const tf = await getFile(slot.texture); if (tf) entries.push({ src: await imageFileToCanvas(new Uint8Array(tf.data), tf.type), color: [1, 1, 1, 1], verts: new Set(Array.from({ length: geo.positions.length / 3 }, (_, i) => i)) }); }
-    else entries.push(...await modelEntries(model, prep.groups, 0));
+    else entries.push(...await modelEntries(model, groups, 0));
     info.push(model.positions.length / 3 + ' verts, rig=' + prep.rigMode);
+    if (geo.positions.length / 3 > HEAVY) await breath();
+    prepInfo = importReport(model, prep); if (stale()) throw STALE;
   } else if (!(slot && slot.mode === 'hide')) {
     const d = decodeMesh(part.mesh); let n = d.count;
     geo = { positions: d.positions, normals: d.normals || new Float32Array(n * 3), uvs: d.uvs || new Float32Array(n * 2), joints: d.joints, weights: d.weights, groups: d.groups };
@@ -1352,7 +1905,8 @@ async function buildSlotGeo(A, part, slot, getFile, log = () => {}) {
       if (geo.positions.length / 3 > before) info.push('hood up');
     }
   }
-  return { geo, entries, info, look, texT };
+  if (geo && pid === 'gloves') geo.pair = pairPivots(geo.positions);
+  return { geo, entries, info, look, texT, report: prepInfo };
 }
 /* ---- sleeve length (hoodie / T-shirt): slide the sleeve along the arm, keep the cuff, borrow the arm skin below it ----
    len: 1 = as made; 0.3 = short (above the elbow); 1.15 = a little over the hands */
@@ -1718,12 +2272,170 @@ function headShape(A, host, over = []) {
   return { top, ear, cz, heads, bone: hb ? 'head' : 'root' };
 }
 // One accessory's geometry (before the editor transform) + its texture entries (vertex numbers start at 0)
-async function buildAccGeo(A, host, acc, getFile, parts = {}) {
-  const m = await loadFromStore(getFile, acc.model, acc.extras);
-  const a = prepareAccessory(A, host, m, acc);
+async function waistShape(A, parts, getFile, lower) {
+  const ids = [lower, 'pants', 'shorts'].filter(Boolean);
+  for (const id of ids) {
+    const part = A.parts.find(p => p.id === id), slot = parts[id]; if (!part || (slot && slot.mode === 'hide')) continue;
+    const b = await buildSlotGeo(A, part, slot || null, getFile); let geo = b.geo; if (!geo) continue;
+    if (slot && slot.xf) geo = applyXf(geo, slot.xf);
+    return { geo, part };
+  }
+  return null;
+}
+function convexHull2(pts) {   // [[x,z]...] -> hull, counter-clockwise
+  pts = pts.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]); if (pts.length < 3) return pts;
+  const cr = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]), lo = [], hi = [];
+  for (const p of pts) { while (lo.length >= 2 && cr(lo[lo.length - 2], lo[lo.length - 1], p) <= 0) lo.pop(); lo.push(p); }
+  for (let i = pts.length - 1; i >= 0; i--) { const p = pts[i]; while (hi.length >= 2 && cr(hi[hi.length - 2], hi[hi.length - 1], p) <= 0) hi.pop(); hi.push(p); }
+  return lo.slice(0, -1).concat(hi.slice(0, -1));
+}
+function* beltSteps(A, host, model, acc, waist) {
+  const b = Object.assign({ height: 0, fit: 0, width: 1, dip: 0, tail: 0.15 }, acc.belt || {});
+  const nV = model.positions.length / 3, MP = model.positions;
+  // the model: a straight strap along x, its width along z, outer face +y, buckle at the +x end
+  let mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < nV; i++) for (let a = 0; a < 3; a++) { mn[a] = Math.min(mn[a], MP[i * 3 + a]); mx[a] = Math.max(mx[a], MP[i * 3 + a]); }
+  // a model that is already a closed loop (wider and deeper than it is tall) is re-curved onto the waist; a straight strap is wrapped round it
+  const H0 = mx[1] - mn[1], ring = (mx[0] - mn[0]) > 3 * H0 && (mx[2] - mn[2]) > 3 * H0;
+  const Lm = mx[0] - mn[0], xb = mx[0] - 0.04 * Lm, strapEnd = mx[0] - 0.15 * Lm;
+  const ys = [], zs = []; for (let i = 0; i < nV; i++) if (MP[i * 3] < strapEnd) { ys.push(MP[i * 3 + 1]); zs.push(MP[i * 3 + 2]); }
+  ys.sort((p, q) => p - q); zs.sort((p, q) => p - q);
+  const y0 = ys[Math.floor(ys.length * 0.02)], tk = ys[Math.floor(ys.length * 0.98)] - y0, zc = (zs[0] + zs[zs.length - 1]) / 2, hw = (zs[zs.length - 1] - zs[0]) / 2;
+  // ring: the strap's own height (the 80% middle of the heights, so the buckle doesn't count) is 100%
+  let ringH = 0, ringY = 0;
+  if (ring) { const hs = []; for (let i = 0; i < nV; i++) hs.push(MP[i * 3 + 1]); hs.sort((p, q) => p - q); const lo0 = hs[Math.floor(hs.length * 0.1)], hi0 = hs[Math.floor(hs.length * 0.9)]; ringH = Math.max(1e-3, hi0 - lo0); ringY = (lo0 + hi0) / 2; }
+  const w = (ring ? ringH : 0.04) * Math.max(0.4, Math.min(2.5, b.width)), sw = ring ? w / ringH : w / (2 * hw);
+  // the waist at belt height: every point of the pants within the belt's band, seen from above
+  const G = waist.geo, GP = G.positions; let top = -Infinity; for (let i = 1; i < GP.length; i += 3) top = Math.max(top, GP[i]);
+  const yc = top - 0.6 * w + b.height, dip = Math.max(0, b.dip), lo = yc - dip - w / 2 - 0.01, hi = yc + w / 2 + 0.01, pts = [], band = [];
+  for (let y = lo; y <= hi + 1e-6; y += 0.004) for (const g of G.groups) { const ix = g.indices || g; for (let t = 0; t + 2 < ix.length; t += 3) for (let e = 0; e < 3; e++) {
+    const a = ix[t + e] * 3, c = ix[t + (e + 1) % 3] * 3, ya = GP[a + 1] - y, yb = GP[c + 1] - y;
+    if ((ya < 0) !== (yb < 0)) { const f = ya / (ya - yb); pts.push([GP[a] + (GP[c] - GP[a]) * f, GP[a + 2] + (GP[c + 2] - GP[a + 2]) * f]); }
+  } }
+  for (let i = 0; i < GP.length / 3; i++) if (GP[i * 3 + 1] > lo - 0.03 && GP[i * 3 + 1] < hi + 0.03) band.push(i);
+  if (pts.length < 6) throw new Error('Couldn\'t find your rider\'s waist (no pants or shorts at belt height).');
+  // a belt bridges the dips like a rubber band: the convex outline, pushed out by the gap, corners rounded and smoothed
+  let hull = convexHull2(pts); let cx = 0, cz = 0; for (const p of hull) { cx += p[0]; cz += p[1]; } cx /= hull.length; cz /= hull.length;
+  const gap = 0.003 + b.fit, NB = 360, R = new Float64Array(NB);
+  for (let k = 0; k < NB; k++) {   // radius of the outline in direction k (k = 0: the front, -z; then towards +x)
+    const ang = k / NB * 2 * Math.PI, dx = Math.sin(ang), dz = -Math.cos(ang); let best = 0;
+    for (let i = 0; i < hull.length; i++) { const p = hull[i], q = hull[(i + 1) % hull.length];
+      const ex = q[0] - p[0], ez = q[1] - p[1], den = dx * ez - dz * ex; if (Math.abs(den) < 1e-12) continue;
+      const tt = ((p[0] - cx) * ez - (p[1] - cz) * ex) / den, u = ((p[0] - cx) * dz - (p[1] - cz) * dx) / den;
+      if (tt > 0 && u >= -1e-6 && u <= 1 + 1e-6) best = Math.max(best, tt); }
+    R[k] = best;
+  }
+  for (let pass = 0; pass < 6; pass++) { const r0 = R.slice(); for (let k = 0; k < NB; k++) R[k] = Math.max(r0[k], (r0[(k + NB - 2) % NB] + r0[(k + NB - 1) % NB] + r0[k] + r0[(k + 1) % NB] + r0[(k + 2) % NB]) / 5); }
+  // path around the waist, measured by length from the front
+  const path = [], len = [0];
+  for (let k = 0; k <= NB; k++) { const ang = k / NB * 2 * Math.PI, r = R[k % NB] + gap; path.push([cx + r * Math.sin(ang), cz - r * Math.cos(ang), ang]); if (k) len.push(len[k - 1] + Math.hypot(path[k][0] - path[k - 1][0], path[k][1] - path[k - 1][1])); }
+  const C = len[NB];
+  const at = a => {   // point, outward normal and direction of travel at length a (wraps round)
+    const m = ((a % C) + C) % C; let k = 1; while (k < NB && len[k] < m) k++;
+    const f = (m - len[k - 1]) / ((len[k] - len[k - 1]) || 1), p = path[k - 1], q = path[k], tx = q[0] - p[0], tz = q[1] - p[1], tl = Math.hypot(tx, tz) || 1;
+    return { x: p[0] + tx * f, z: p[1] + tz * f, ang: p[2] + (q[2] - p[2]) * f, tx: tx / tl, tz: tz / tl, nx: tz / tl, nz: -tx / tl };
+  };
+  const tail = Math.max(0.03, Math.min(0.4, b.tail)), natural = (xb - mn[0]) * sw;
+  const sl = natural < C + 0.05 ? (C + 0.05) / (xb - mn[0]) : Math.min(sw, (C + tail) / (xb - mn[0]));
+  const P = new Float32Array(nV * 3), N = new Float32Array(nV * 3), UV = new Float32Array(nV * 2);
+  const smooth = (a0, a1, x) => { const t = Math.max(0, Math.min(1, (x - a0) / (a1 - a0))); return t * t * (3 - 2 * t); };
+  if (ring) {
+    // the loop's own inside edge, by angle round its middle (0 = front, -z; then towards +x)
+    const mcx = (mn[0] + mx[0]) / 2, mcz = (mn[2] + mx[2]) / 2, RB = 180, rin = new Float64Array(RB).fill(Infinity);
+    const angOf = i => { let a = Math.atan2(MP[i * 3] - mcx, -(MP[i * 3 + 2] - mcz)); if (a < 0) a += 2 * Math.PI; return a; };
+    for (let i = 0; i < nV; i++) { const k = Math.min(RB - 1, Math.floor(angOf(i) / (2 * Math.PI) * RB)), r = Math.hypot(MP[i * 3] - mcx, MP[i * 3 + 2] - mcz); if (r < rin[k]) rin[k] = r; }
+    for (let k = 0; k < RB; k++) if (!isFinite(rin[k])) { let a = 1; while (a < RB && !isFinite(rin[(k + a) % RB]) && !isFinite(rin[(k - a + RB) % RB])) a++; rin[k] = isFinite(rin[(k + a) % RB]) ? rin[(k + a) % RB] : rin[(k - a + RB) % RB]; }
+    const rs = rin.slice(); for (let k = 0; k < RB; k++) { let t = 0; for (let d = -3; d <= 3; d++) t += rs[(k + d + RB) % RB]; rin[k] = t / 7; }
+    const rAt = a => { const f = a / (2 * Math.PI) * RB - 0.5, k0 = Math.floor(f), w2 = f - k0; return rin[(k0 + RB) % RB] * (1 - w2) + rin[(k0 + 1 + RB) % RB] * w2; };
+    // how far round the loop each angle is (as a share of its length), so the buckle stays at the front and the rest spreads evenly
+    const ML = [0]; let prevP = null;
+    for (let k = 0; k <= RB; k++) { const a = k / RB * 2 * Math.PI, r = rAt(a), p = [r * Math.sin(a), -r * Math.cos(a)]; if (prevP) ML.push(ML[ML.length - 1] + Math.hypot(p[0] - prevP[0], p[1] - prevP[1])); prevP = p; }
+    const MLt = ML[RB], share = a => { const f = a / (2 * Math.PI) * RB, k0 = Math.min(RB - 1, Math.floor(f)); return (ML[k0] + (ML[k0 + 1] - ML[k0]) * (f - k0)) / MLt; };
+    for (let i = 0; i < nV; i++) {
+      if (!(i & 1023)) yield 0.1 + 0.4 * i / nV;
+      const a = angOf(i), r = Math.hypot(MP[i * 3] - mcx, MP[i * 3 + 2] - mcz), y = MP[i * 3 + 1], g = at(share(a) * C);
+      let nx = g.nx, nz = g.nz; if (nx * (g.x - cx) + nz * (g.z - cz) < 0) { nx = -nx; nz = -nz; }
+      const off = (r - rAt(a)) * sw, Y = yc - dip * (1 + Math.cos(g.ang)) / 2 + (y - ringY) * sw;
+      P[i * 3] = g.x + nx * off; P[i * 3 + 1] = Y; P[i * 3 + 2] = g.z + nz * off;
+      // normals: the model's (round the loop, outwards, up) at this angle -> the same on the waist
+      const ta = [Math.cos(a), Math.sin(a)], oa = [Math.sin(a), -Math.cos(a)];   // travel and outward directions of the model loop in (x, z)
+      const mnx = model.normals[i * 3], mny = model.normals[i * 3 + 1], mnz = model.normals[i * 3 + 2];
+      const along = mnx * ta[0] + mnz * ta[1], out = mnx * oa[0] + mnz * oa[1];
+      const ox = along * g.tx + out * nx, oz = along * g.tz + out * nz, ol = Math.hypot(ox, mny, oz) || 1;
+      N[i * 3] = ox / ol; N[i * 3 + 1] = mny / ol; N[i * 3 + 2] = oz / ol;
+      UV[i * 2] = model.uvs[i * 2]; UV[i * 2 + 1] = 1 - model.uvs[i * 2 + 1];
+    }
+  } else for (let i = 0; i < nV; i++) {
+    if (!(i & 1023)) yield 0.1 + 0.4 * i / nV;
+    const x = MP[i * 3], y = MP[i * 3 + 1], z = MP[i * 3 + 2], a = (xb - x) * sl, g = at(a);
+    let nx = g.nx, nz = g.nz; if (nx * (g.x - cx) + nz * (g.z - cz) < 0) { nx = -nx; nz = -nz; }
+    const over = smooth(C - 0.12, C - 0.02, a) * tk * sw * 1.3;   // the tail goes over the start of the strap
+    const off = (y - y0) * sw + over, Y = yc - dip * (1 + Math.cos(g.ang)) / 2 + (z - zc) * sw;
+    P[i * 3] = g.x + nx * off; P[i * 3 + 1] = Y; P[i * 3 + 2] = g.z + nz * off;
+    // normals: the model's (along, out, across) -> (travel, outward, up)
+    const mnx = model.normals[i * 3], mny = model.normals[i * 3 + 1], mnz = model.normals[i * 3 + 2];
+    const ox = -g.tx * mnx + nx * mny, oz = -g.tz * mnx + nz * mny, oy = mnz, ol = Math.hypot(ox, oy, oz) || 1;
+    N[i * 3] = ox / ol; N[i * 3 + 1] = oy / ol; N[i * 3 + 2] = oz / ol;
+    UV[i * 2] = model.uvs[i * 2]; UV[i * 2 + 1] = 1 - model.uvs[i * 2 + 1];
+  }
+  // skin each point like the nearest bit of the pants, so the belt bends with them
+  const J = new Float32Array(nV * 4), Wt = new Float32Array(nV * 4), wp = waist.part, remap = new Map(wp.boneNames.map((nm, j) => [j, boneIndexFor(A, host, nm)]));
+  const rootIdx = boneIndexFor(A, host, 'root');
+  for (let i = 0; i < nV; i++) {
+    if (!(i & 1023)) yield 0.5 + 0.5 * i / nV;
+    let best = -1, bd = Infinity; for (const j of band) { const dx = GP[j * 3] - P[i * 3], dy = GP[j * 3 + 1] - P[i * 3 + 1], dz = GP[j * 3 + 2] - P[i * 3 + 2], dd = dx * dx + dy * dy + dz * dz; if (dd < bd) { bd = dd; best = j; } }
+    if (best >= 0 && G.joints && G.weights) for (let c = 0; c < 4; c++) { J[i * 4 + c] = remap.get(G.joints[best * 4 + c]) || 0; Wt[i * 4 + c] = G.weights[best * 4 + c]; }
+    else { J[i * 4] = rootIdx; Wt[i * 4] = 1; }
+  }
+  // keep the triangles facing out whichever way the mapping turned them
+  let flip = 0;
+  const groups = model.groups.map(g => {
+    const ix = g.indices, out = new Uint32Array(ix.length);
+    if (!flip) for (let t = 0; t + 2 < ix.length && Math.abs(flip) < 50; t += 3) {
+      const [a, b2, c] = [ix[t], ix[t + 1], ix[t + 2]];
+      const e1 = [P[b2 * 3] - P[a * 3], P[b2 * 3 + 1] - P[a * 3 + 1], P[b2 * 3 + 2] - P[a * 3 + 2]], e2 = [P[c * 3] - P[a * 3], P[c * 3 + 1] - P[a * 3 + 1], P[c * 3 + 2] - P[a * 3 + 2]];
+      const fn = V.cross(e1, e2), nn = [N[a * 3] + N[b2 * 3] + N[c * 3], N[a * 3 + 1] + N[b2 * 3 + 1] + N[c * 3 + 1], N[a * 3 + 2] + N[b2 * 3 + 2] + N[c * 3 + 2]];
+      const dd = V.dot(fn, nn); if (Math.abs(dd) > 1e-12) flip += dd > 0 ? 1 : -1;
+    }
+    return { mat: g.mat, ix, out };
+  });
+  // a triangle faces the way its corners turn (as in the headphones: mirrored, then two corners swapped)
+  const swap = flip < 0;
+  for (const g of groups) for (let t = 0; t + 2 < g.ix.length; t += 3) { g.out[t] = g.ix[t]; g.out[t + 1] = swap ? g.ix[t + 2] : g.ix[t + 1]; g.out[t + 2] = swap ? g.ix[t + 1] : g.ix[t + 2]; }
+  return { positions: P, normals: N, uvs: UV, joints: J, weights: Wt, groups: groups.map(g => ({ mat: g.mat, indices: g.out })), bone: 'root', info: { circumference: C, top, yc } };
+}
+/* a belt model of your own, laid out the way the belt fitter reads one: a straight strap along x (buckle at the +x
+   end), its thickness along y (outer face +y), its width along z. A model that's already a loop (flat ring, y up) is left
+   as it is. Strap axes come from its shape: longest = length, thinnest = thickness; the buckle is the bulkier end. */
+function layOutBelt(model) {
+  const P = model.positions, n = P.length / 3; let mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < n; i++) for (let a = 0; a < 3; a++) { mn[a] = Math.min(mn[a], P[i * 3 + a]); mx[a] = Math.max(mx[a], P[i * 3 + a]); }
+  const H = mx[1] - mn[1]; if ((mx[0] - mn[0]) > 3 * H && (mx[2] - mn[2]) > 3 * H) return model;   // a loop already
+  let c = [0, 0, 0]; for (let i = 0; i < n; i++) c = V.add(c, [P[i * 3], P[i * 3 + 1], P[i * 3 + 2]]); c = V.scale(c, 1 / n);
+  const C = new Array(9).fill(0); for (let i = 0; i < n; i++) { const d = [P[i * 3] - c[0], P[i * 3 + 1] - c[1], P[i * 3 + 2] - c[2]]; for (let r = 0; r < 3; r++) for (let k = 0; k < 3; k++) C[r * 3 + k] += d[r] * d[k]; }
+  const E = eig3(C); let L = V.norm(E[0].vec), T = V.norm(E[2].vec);
+  const at = (ax, i) => ax[0] * (P[i * 3] - c[0]) + ax[1] * (P[i * 3 + 1] - c[1]) + ax[2] * (P[i * 3 + 2] - c[2]);
+  let lo = Infinity, hi = -Infinity; for (let i = 0; i < n; i++) { const t = at(L, i); lo = Math.min(lo, t); hi = Math.max(hi, t); }
+  const len = hi - lo || 1, spread = (a, b) => { let tl = Infinity, th = -Infinity, cnt = 0; for (let i = 0; i < n; i++) { const u = (at(L, i) - lo) / len; if (u < a || u > b) continue; const t = at(T, i); tl = Math.min(tl, t); th = Math.max(th, t); cnt++; } return cnt ? { th: th - tl, mid: (th + tl) / 2 } : { th: 0, mid: 0 }; };
+  const e0 = spread(0, 0.1), e1 = spread(0.9, 1), body = spread(0.3, 0.7);
+  if (e0.th > e1.th) L = V.scale(L, -1);   // buckle (bulkier end) at +x
+  const buckle = e0.th > e1.th ? e0 : e1; if (buckle.mid - body.mid < 0) T = V.scale(T, -1);   // the buckle stands out on the outer face (+y)
+  const Wd = V.cross(L, T), R = R3.T(R3.fromCols(L, T, Wd));   // model -> (x = L, y = T, z = W)
+  const pos = new Float32Array(P.length), nor = new Float32Array(P.length);
+  for (let i = 0; i < n; i++) { pos.set(R3.apply(R, [P[i * 3] - c[0], P[i * 3 + 1] - c[1], P[i * 3 + 2] - c[2]]), i * 3); nor.set(R3.apply(R, [model.normals[i * 3], model.normals[i * 3 + 1], model.normals[i * 3 + 2]]), i * 3); }
+  return Object.assign({}, model, { positions: pos, normals: nor });
+}
+const buildAccGeo = (A, host, acc, getFile, parts = {}, log = () => {}) => newest(acc, stale => accGeo(A, host, acc, getFile, parts, log, stale));
+async function accGeo(A, host, acc, getFile, parts, log, stale) {
+  const m0 = await loadFromStore(getFile, acc.model, acc.extras), belt = acc.wrap === 'belt', m = belt ? layOutBelt(m0) : m0;
+  const sayAcc = String(acc.name || 'the item').slice(0, 40); let a;
+  if (belt) { const w = await waistShape(A, parts, getFile, acc.lower); if (!w) throw new Error('Wrapping it round the waist needs pants or shorts on your rider.'); a = await fit('belt', A, { part: host, model: m, acc, waist: w }, sayAcc, log, stale); }
+  else a = await fit('acc', A, { part: host, model: m, acc }, sayAcc, log, stale);
+  if (a.positions.length / 3 > HEAVY) await breath();
   let entries = null;
   if (acc.texture) { const tf = await getFile(acc.texture); if (tf) entries = [{ src: await imageFileToCanvas(new Uint8Array(tf.data), tf.type), color: [1, 1, 1, 1], verts: new Set(Array.from({ length: a.positions.length / 3 }, (_, i) => i)) }]; }
   if (!entries) entries = await modelEntries(m, a.groups, 0);
+  if (stale()) throw STALE;
   return { geo: a, entries };
 }
 /* ---- waist gap filler: a band tucked under the shirt hem and the top of the pants ----
@@ -1822,6 +2534,9 @@ const HUD_ITEMS = {
 // they're shrunk to nothing when the game data is built, so they change on the next reload
 const HUD_SCALE = {};   // nothing needs a reload any more (kept for items that can only be hidden when the data is built)
 const HUD_WRAP = { settings: true, chat: true };
+// room kept around a wrapped item, so things that hang over its edge aren't cut off by the mask (the chat button's red unread badge)
+const HUD_PAD = { chat: 30 };
+const HUD_SPLIT = { chat: 2 };   // its unread badge gets its own holder, numbered this many after the button's (see hudMasks)
 function gameObjectsOf(sf) {   // [{pid, name, comps:[{fileId, pathId}]}]
   const u8 = sf.u8, dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength), le = sf.le, out = [];
   for (const [pid, o] of sf.byPid) {
@@ -1867,7 +2582,7 @@ function readCube(sf, o) {
   const u = sf.u8, dv = new DataView(u.buffer, u.byteOffset, u.byteLength), TD = new TextDecoder(); let p = o.start;
   const al = () => { p = o.start + ((p - o.start + 3) & ~3); }, i32 = () => { const v = dv.getInt32(p, true); p += 4; return v; };
   const str = () => { const l = i32(); const v = TD.decode(u.subarray(p, p + l)); p += l; al(); return v; };
-  const t = { sf, obj: o }; t.name = str(); p += 6; al();
+  const t = { sf, obj: o }; t.name = str(); p += sf.u6 ? 1 : 6; al();
   t.wPos = p; t.width = i32(); t.height = i32(); i32(); i32(); t.format = i32(); t.mipCount = i32();
   t.afterMip = p; p += 3; al(); str(); p += 1; al(); i32();
   t.imgCountPos = p; t.imageCount = i32(); i32(); p += 24; i32(); i32();
@@ -1991,6 +2706,50 @@ function hudMasks(A, add, report, allowWrap = false) {
       dv.setInt32(p, comps.length, le); p += 4; for (const c of comps) { dv.setInt32(p, 0, le); dv.setBigInt64(p + 4, c, le); p += 12; }
       b.set(layerSrc, p); p += 4; dv.setInt32(p, nb.length, le); p += 4; b.set(nb, p); p += (nb.length + 3) & ~3; b.set(tailSrc, p); return b;
     };
+    const goByPid = new Map(gos.map(x => [x.pid, x]));
+    const rtBytes = (goPid, kids, father, anchors, tailSrc) => {   // a RectTransform at the origin (no turn, scale 1)
+      const b = new Uint8Array(56 + kids.length * 12 + 12 + tailSrc.length), d = new DataView(b.buffer);
+      d.setInt32(0, 0, le); d.setBigInt64(4, goPid, le); d.setFloat32(24, 1, le); d.setFloat32(40, 1, le); d.setFloat32(44, 1, le); d.setFloat32(48, 1, le);
+      d.setInt32(52, kids.length, le); kids.forEach((c, i) => { d.setInt32(56 + i * 12, 0, le); d.setBigInt64(60 + i * 12, c, le); });
+      const f = 56 + kids.length * 12; d.setInt32(f, 0, le); d.setBigInt64(f + 4, father, le);
+      b.set(tailSrc, f + 12); anchors.forEach((v, i) => d.setFloat32(f + 12 + i * 4, v, le)); return b;
+    };
+    // the chat button: in its holder exactly as before (cropped like the gear), but its unread badge moves out of the
+    // button into a holder of its own next to it, so the crop can't cut it off. That holder is a game screen switch too
+    // (named after the button's, numbered on from them), with room on the badge's side; inside it, a frame the button's
+    // size puts the badge on the same corner as before.
+    //   parent -> SSM_HUD_chat_n (switch, crop) -> button
+    //          -> SSM_HUD_chat_n+2 (switch, roomy) -> frame -> unread badge
+    function splitOut(rt, wRt, parent, crb, layer, wTail, pad, piv, badgeName) {
+      const rb = bytesOf(rt), rdv = new DataView(rb.buffer), n = rdv.getInt32(52, le), kids = [];
+      for (let i = 0; i < n; i++) kids.push(rdv.getBigInt64(60 + i * 12, le));
+      const dvU = new DataView(u8.buffer, u8.byteOffset);
+      const badgePid = kids.find(c => { const o = sf.byPid.get(c), x = o && goByPid.get(dvU.getBigInt64(o.start + 4, le)); return x && /badge/i.test(x.name); });
+      const badge = badgePid !== undefined && sf.byPid.get(badgePid); if (!badge) return;
+      const tailSrc = rb.slice(56 + n * 12 + 12);
+      const bhGo = newPathId(sf), bhRt = newPathId(sf), fGo = newPathId(sf), fRt = newPathId(sf);
+      // the button, without the badge
+      const nb = rtBytes(0n, kids.filter(c => c !== badgePid), 0n, [], tailSrc); nb.set(rb.subarray(0, 52)); new DataView(nb.buffer).setBigInt64(56 + (n - 1) * 12 + 4, rdv.getBigInt64(56 + n * 12 + 4, le), le); put(rt, nb);
+      // the badge: in the frame, switched off until the game shows it for unread messages (it used to vanish with the
+      // button when the game hides the button, as in singleplayer)
+      const bb = bytesOf(badge), bdv = new DataView(bb.buffer), bn = bdv.getInt32(52, le); bdv.setInt32(56 + bn * 12, 0, le); bdv.setBigInt64(56 + bn * 12 + 4, fRt, le); put(badge, bb);
+      const bGo = goByPid.get(dvU.getBigInt64(badge.start + 4, le));
+      if (bGo) { const gb = bytesOf(bGo.o), act = ((bGo.nameEnd - bGo.o.start + 3) & ~3) + 2; if (act < gb.length) { gb[act] = 0; put(bGo.o, gb); } }
+      // badge holder: the button holder's place and size, grown by pad away from its pivot (toward the badge)
+      const h = sf.adds.find(a => a.pathId === wRt).bytes, hdv = new DataView(h.buffer), hn = hdv.getInt32(52, le), hTail = h.slice(56 + hn * 12 + 12);
+      const bh = rtBytes(bhGo, [fRt], parent.pathId, [], hTail), bhd = new DataView(bh.buffer); bh.set(h.subarray(12, 52), 12);
+      for (const ax of [0, 1]) bhd.setFloat32(56 + 12 + 12 + 24 + ax * 4, bhd.getFloat32(56 + 12 + 12 + 24 + ax * 4, le) + pad, le);
+      sf.adds.push({ pathId: bhRt, classId: 224, bytes: bh });
+      sf.adds.push({ pathId: fRt, classId: 224, bytes: rtBytes(fGo, [badgePid], bhRt, [0, 0, 1, 1, 0, 0, -pad, -pad, piv[0], piv[1]], tailSrc) });
+      // the parent lists it right after the button's holder (drawn after it, so the badge is on top)
+      const pb = bytesOf(parent), pdv = new DataView(pb.buffer), pk = pdv.getInt32(52, le), pl = [];
+      for (let i = 0; i < pk; i++) { const c = pdv.getBigInt64(60 + i * 12, le); pl.push(c); if (c === wRt) pl.push(bhRt); }
+      const np = rtBytes(0n, pl, pdv.getBigInt64(56 + pk * 12 + 4, le), [], pb.slice(56 + pk * 12 + 12)); np.set(pb.subarray(0, 52)); put(parent, np);
+      const c2 = crb.slice(); new DataView(c2.buffer).setBigInt64(4, bhGo, le);
+      const bCr = newObj(222, c2), bImg = newObj(114, maskImage(bhGo), imgT.typeIndex), bMask = newObj(114, maskComp(bhGo), maskT.typeIndex);
+      sf.adds.push({ pathId: bhGo, classId: 1, bytes: goBytes([bhRt, bCr, bImg, bMask], layer, badgeName, wTail) });
+      sf.adds.push({ pathId: fGo, classId: 1, bytes: goBytes([fRt], layer, 'SSM_badge_frame', wTail) });
+    }
     const count = {};
     for (const [k, g] of targets) {
       const n = count[k] = (count[k] || 0) + 1, newName = 'SSM_HUD_' + k + '_' + n;
@@ -2013,6 +2772,10 @@ function hudMasks(A, add, report, allowWrap = false) {
       hb.set(rb.subarray(0, 52)); hdv.setInt32(0, 0, le); hdv.setBigInt64(4, wGo, le);
       hdv.setInt32(52, 1, le); hdv.setInt32(56, 0, le); hdv.setBigInt64(60, rt.pathId, le);
       hb.set(rb.subarray(fOff, fOff + 12), 68); hb.set(rb.subarray(aOff), 80);
+      // extra room for things that hang over the edge (the chat button's unread badge). The holder grows away from
+      // its pivot, so the object keeps its place with its position at 0 (the game resets that position as it runs)
+      const pad = HUD_SPLIT[k] ? 0 : HUD_PAD[k] || 0;   // (split: the room goes to the badge's own holder instead)
+      if (pad) for (const ax of [0, 1]) hdv.setFloat32(80 + 24 + ax * 4, hdv.getFloat32(80 + 24 + ax * 4, le) + pad, le);
       sf.adds.push({ pathId: wRt, classId: 224, bytes: hb });
       // the object: fills its holder (anchors 0..1, no offset), sits at the holder's origin
       rdv.setFloat32(12, 0, le); rdv.setFloat32(16, 0, le); rdv.setFloat32(20, 0, le); rdv.setFloat32(24, 1, le);   // rotation
@@ -2021,6 +2784,7 @@ function hudMasks(A, add, report, allowWrap = false) {
       rdv.setInt32(fOff, 0, le); rdv.setBigInt64(fOff + 4, wRt, le);
       const piv = [rdv.getFloat32(aOff + 32, le), rdv.getFloat32(aOff + 36, le)];
       [0, 0, 1, 1, 0, 0, 0, 0].forEach((v, i) => rdv.setFloat32(aOff + i * 4, v, le)); rdv.setFloat32(aOff + 32, piv[0], le); rdv.setFloat32(aOff + 36, piv[1], le);
+      if (pad) for (const ax of [0, 1]) { rdv.setFloat32(aOff + 16 + ax * 4, 0, le); rdv.setFloat32(aOff + 24 + ax * 4, -pad, le); }   // the object: the holder minus the extra room, position 0
       put(rt, rb);
       // the parent lists the holder where the object was
       const pb = bytesOf(parent), pdv = new DataView(pb.buffer), pk = pdv.getInt32(52, le);
@@ -2031,40 +2795,106 @@ function hudMasks(A, add, report, allowWrap = false) {
       const wCr = newObj(222, crb), wImg = newObj(114, maskImage(wGo), imgT.typeIndex), wMask = newObj(114, maskComp(wGo), maskT.typeIndex);
       const wTail = tail.slice(); if (wTail.length >= 3) wTail[2] = 1;
       sf.adds.push({ pathId: wGo, classId: 1, bytes: goBytes([wRt, wCr, wImg, wMask], layer, newName, wTail) });
+      if (HUD_SPLIT[k]) splitOut(rt, wRt, parent, crb, layer, wTail, HUD_PAD[k] || 0, piv, 'SSM_HUD_' + k + '_' + (n + HUD_SPLIT[k]));
     }
     for (const [o, b] of pending) add(sf, o, b);
     report.push('hud: game screen switches for ' + Object.entries(count).map(([k, n]) => k + ' (' + n + ')').join(', '));
   }
 }
-async function applyRecipe(webBytes, recipe, getFile, log = () => {}) {
-  const A = analyze(webBytes);
+/* ---- the finished game data, read back before the game gets it ----
+   Everything is looked up again from the finished bytes alone, the way the game does it: the package, each file's table of
+   objects, and everything that was changed. Only tables are read and only a few untouched objects compared, so it takes a
+   moment, not seconds. Throws with the reason when anything doesn't hold. */
+function checkBuild(out, files, bundle, repl) {
+  const bad = why => { throw new Error(why); }, eq = (a, b, n) => { for (let i = 0; i < n; i++) if (a[i] !== b[i]) return false; return true; };
+  const got = readWebData(out); if (got.length !== files.length) bad('files are missing');
+  got.forEach((f, i) => { if (f.name !== files[i].name || f.data.length !== files[i].data.length) bad(f.name + ' has the wrong size'); });
+  // the package: read in place (it's written uncompressed)
+  const u8 = got.find(f => f.name === 'data.unity3d').data, r = new Reader(u8, false);
+  if (r.cstr() !== 'UnityFS' || r.u32() !== bundle.version || r.cstr() !== bundle.uv || r.cstr() !== bundle.rev || r.i64() !== u8.length) bad('the package\'s header is wrong');
+  r.u32(); r.u32(); r.u32(); r.align(16); r.p += 16; let total = 0; for (let n = r.i32(); n > 0; n--) { total += r.u32(); r.p += 6; }
+  const nodes = []; for (let n = r.i32(); n > 0; n--) nodes.push({ off: r.i64(), size: r.i64(), flags: r.u32(), name: r.cstr() });
+  r.align(16); const base = r.p; if (base + total !== u8.length || nodes.length !== bundle.nodes.length) bad('the package\'s list is wrong');
+  let end = 0; nodes.forEach((n, i) => { const b = bundle.nodes[i]; if (n.name !== b.name || n.flags !== b.flags || n.size !== b.data.length || n.off !== end) bad(n.name + ' is in the wrong place'); end += n.size; }); if (end !== total) bad('the package\'s size is wrong');
+  for (const [sf, map] of repl) {
+    const i = bundle.nodes.indexOf(sf.node), d = u8.subarray(base + nodes[i].off, base + nodes[i].off + nodes[i].size), g = readSF(d, sf.name), adds = new Map(sf.adds.map(a => [a.pathId, a]));
+    if (g.objs.length !== sf.objs.length + adds.size || g.byPid.size !== g.objs.length || g.types.length !== sf.types.length) bad(sf.name + ' has the wrong number of objects');
+    // no object overlaps another or runs past the end
+    let at = g.dataOffset; for (const o of g.objs.slice().sort((a, b) => a.start - b.start || a.size - b.size)) { if (o.start < at || o.start % 8 || o.start + o.size > d.length) bad(sf.name + ' has objects in each other\'s way'); at = o.start + o.size; }
+    const step = Math.max(1, Math.floor(sf.objs.length / 200));
+    g.objs.forEach((o, k) => {
+      const was = sf.objs[k], add = was ? null : adds.get(o.pathId), put = was ? map.get(was) : add && add.bytes; if (!was && !add) bad(sf.name + ' has an unknown object');
+      const src = put || sf.u8.subarray(was.start, was.start + was.size), cls = was ? was.classId : add.classId;
+      if (was && o.pathId !== was.pathId || o.classId !== cls || o.size !== src.length) bad('object ' + o.pathId + ' in ' + sf.name + ' is wrong');
+      if (!put) { if (k % step === 0 && !eq(d.subarray(o.start, o.start + o.size), src, Math.min(64, o.size))) bad('an untouched object in ' + sf.name + ' changed'); return; }
+      // what was changed is read the way the game reads it
+      if (cls === 43) {
+        const m = readMesh(g, o), L = streamLayout(m.channels, m.vertexCount), wide = m.indexFormat ? 4 : 2, ix = new (m.indexFormat ? Uint32Array : Uint16Array)(m.indexBuffer.buffer, 0, m.indexBuffer.length / wide);
+        if (L.size !== m.vertexData.length || m.indexBuffer.length % wide) bad('the shape ' + m.name + ' is incomplete');
+        for (const s of m.subMeshes) if (s.firstByte + s.indexCount * wide > m.indexBuffer.length || s.indexCount % 3) bad('the shape ' + m.name + ' has a broken list of triangles');
+        let mx = -1; for (let i2 = 0; i2 < ix.length; i2++) if (ix[i2] > mx) mx = ix[i2]; if (mx >= m.vertexCount) bad('the shape ' + m.name + ' uses points it doesn\'t have');
+      } else if (cls === 137) { const s = readSMR(g, o), mo = s.mesh.fileId === 0 && g.byPid.get(s.mesh.pathId); if (s.mesh.fileId === 0 && s.mesh.pathId !== 0n && (!mo || mo.classId !== 43)) bad('a renderer lost its shape');
+        const dv = new DataView(d.buffer, d.byteOffset, d.byteLength), p = o.start + smrMats(g); for (let k2 = 0; k2 < dv.getInt32(p, g.le); k2++) { const pid = dv.getBigInt64(p + 8 + k2 * 12, g.le), mt = g.byPid.get(pid); if (dv.getInt32(p + 4 + k2 * 12, g.le) === 0 && pid !== 0n && (!mt || mt.classId !== 21)) bad('a renderer lost its material'); }
+      } else if (cls === 21 && add) { for (const e of readMaterial(g, o).texEnvs) if (e.fileId === 0 && e.pathId !== 0n && !g.byPid.has(e.pathId) && MAIN_TEX_RE.test(e.key)) bad('a material lost its picture'); }
+      else if (cls === 28 && add) { const t = readTex(g, o); let n = 0; for (let w = t.width, h = t.height, k2 = 0; k2 < t.mipCount; k2++) { n += w * h * 4; w = Math.max(1, w >> 1); h = Math.max(1, h >> 1); } if (n !== t.data.length) bad('the picture ' + t.name + ' is incomplete'); }
+    });
+  }
+}
+// what the player is told when models can't work with this version of the game (window.__ssmHealth.models)
+const trouble = { rider: false, parts: false, build: false }; let said = null;
+const KNOWN = ['body_head', 'eyes', 'hoodie', 'tshirt', 'pants', 'shorts', 'helmet', 'beanie', 'goggles', 'left_ski', 'right_ski'];   // the game's own names for the rider's parts
+function modelsHealth(k, on) {
+  if (inside) return; trouble[k] = on;
+  const H = window.__ssmHealth = window.__ssmHealth || {}, was = said;
+  said = trouble.rider || trouble.parts ? 'Models and clothes don\'t work with this version of Shredsauce yet. The normal game still runs.' : trouble.build ? 'Your changes didn\'t fit into the game\'s files, so the normal game was loaded instead.' : null;
+  if (said === was && (!said || H.models)) return; if (said) H.models = said; else if (H.models === was) delete H.models; else return;   // (main.js can have its own to say here: that one stays)
+  window.dispatchEvent(new Event('ssm-health'));
+}
+// the game's cheats are switched on by name: are those names still in it? (its list of names comes with the game data)
+function cheatsHealth(files) {
+  const K = window.SSModKeys, f = files.find(x => /global-metadata\.dat$/i.test(x.name)); if (inside || !K || !K.gone || !window.ssmHealth || !f) return;
+  const t = new TextDecoder('latin1').decode(f.data), has = n => t.includes('\0' + n + '\0'); if (!has('MonoBehaviour') || !has('GameObject')) return;   // (can't be read this way: say nothing)
+  const cheater = has('Cheater'); K.gone.clear(); for (const c of K.CHEATS) if (!cheater || !has(c.m)) K.gone.add(c.m);
+  window.ssmHealth('cheats', K.gone.size && K.gone.size === K.CHEATS.length ? 'Cheats don\'t work with this version of Shredsauce yet. Everything else still does.' : null);
+}
+/* One item that can't be used (a broken or missing model, a belt with no pants under it…) is left off and named in `problems`;
+   the rest still goes on. Trouble that may be gone next time (a dropped connection, storage, memory) stops the build instead,
+   so a half-dressed rider is never kept. */
+async function applyRecipe(webBytes, recipe, getFile0, log = () => {}) {
+  const A = analyze(webBytes), problems = [];
+  const getFile = async id => { try { return await getFile0(id); } catch (e) { if (e && typeof e === 'object') e.ssmStop = true; throw e; } };
+  const left = (what, e) => { if (!e || e.ssmStop || /alloc|out of memory/i.test(e.message || '')) throw e; console.warn('[ReSauce] left off: ' + what, e); problems.push(what + ' (' + e.message + ')'); report.push(what + ': left off, ' + e.message); };
   const repl = new Map(); const add = (sf, o, bytes) => { if (!repl.has(sf)) repl.set(sf, new Map()); repl.get(sf).set(o, bytes); };
   const report = [], plans = {};
-  const accs = (recipe.accessories || []).filter(a => a && a.model), filler = recipe.filler || null;
+  const whole = async f => { const held = [], n = report.length; try { await f((...a) => held.push(a)); } catch (e) { report.length = n; throw e; } for (const a of held) add(...a); };   // (all of it or nothing)
+  const accs = (recipe.accessories || []).filter(a => a && a.model && !a.off), filler = recipe.filler || null;
   // a filler wearing the pants' fabric goes inside the pants mesh, so it shows whatever the pants show (outfit, wardrobe design…)
   const ps0 = (recipe.parts || {}).pants, pantsPart = A.parts.find(p => p.id === 'pants');
   const fillerOnPants = !!(filler && filler.match === 'pants' && pantsPart && !(ps0 && (ps0.mode === 'hide' || ps0.mode === 'replace' || ps0.mode === 'generated')));
   const host = accs.length || (filler && !fillerOnPants) ? accessoryHost(A) : null;
   const ids = new Set(Object.keys(recipe.parts || {})); if (host) ids.add(host.id); if (fillerOnPants) ids.add('pants');
   const skiOn = recipe.skis && Object.keys(recipe.skis).length; if (skiOn) { ids.add('left_ski'); ids.add('right_ski'); }
+  for (const [a, b] of Object.entries(TWIN)) { const t = (recipe.parts || {})[b]; if (t && t.mode === 'replace') ids.add(a); }
+  const missing = [];
   for (const pid of ids) {
-    let slot = (recipe.parts || {})[pid];
-    if (skiOn && /^(left|right)_ski$/.test(pid) && !(slot && (slot.mode === 'hide' || slot.mode === 'replace' || slot.mode === 'generated')))
-      slot = Object.assign({}, slot || { mode: 'original' }, { params: Object.assign({}, slot && slot.params, { ski: recipe.skis }) });
-    const part = A.parts.find(p => p.id === pid); if (!part) { report.push(pid + ': not found in this game version'); continue; }
+    const slot = slotFor(recipe.parts, pid, recipe.skis);
+    const part = A.parts.find(p => p.id === pid); if (!part) { missing.push(pid); report.push(pid + ': not found in this game version'); problems.push(pid.replace(/_/g, ' ') + ' (not in this version of the game)'); continue; }
     const myAccs = part === host ? accs : [], myFiller = (fillerOnPants ? part === pantsPart : part === host) ? filler : null;
     if (slot && slot.mode === 'hide' && !myAccs.length && !myFiller) { add(part.sf, part.obj, writeMesh(part.mesh, hiddenGeo())); report.push(pid + ': hidden'); continue; }
-    let { geo, entries, info, look, texT } = await buildSlotGeo(A, part, slot, getFile, log);
-    if (geo && slot && slot.xf) geo = applyXf(geo, slot.xf);
+    let built, own = slot;
+    try { built = await buildSlotGeo(A, part, slot, getFile, log, recipe.parts || {}); }
+    catch (e) { left(pid.replace(/_/g, ' '), e); if (!myAccs.length && !myFiller) continue; own = null; built = await buildSlotGeo(A, part, null, getFile, log, recipe.parts || {}); }   // (the game's own part stays)
+    let { geo, entries, info, look, texT } = built;
+    if (geo && own && own.xf) geo = applyXf(geo, own.xf);
     for (const acc of myAccs) {
       log('Attaching accessory…');
-      const b = await buildAccGeo(A, part, acc, getFile, recipe.parts || {});
+      let b; try { b = await buildAccGeo(A, part, acc, getFile, recipe.parts || {}, log); } catch (e) { left(acc.name || 'an accessory', e); continue; }
       const a = acc.xf ? applyXf(b.geo, acc.xf) : b.geo;
       const merged = mergeGeo(geo, a); geo = merged.geo;
       entries.push(...shiftEntries(b.entries, merged.offset));
       info.push('accessory on ' + a.bone + ' (' + a.positions.length / 3 + ' verts)');
     }
-    if (myFiller) {
+    if (myFiller) try {
       let ps = null;
       if (myFiller.match === 'pants' && !fillerOnPants) { const id = recipe.wear && recipe.wear.pants, wf = id && await getFile(id).catch(() => null);
         if (wf) ps = await imageFileToCanvas(new Uint8Array(wf.data), 'image/png').catch(() => null); }
@@ -2074,11 +2904,13 @@ async function applyRecipe(webBytes, recipe, getFile, log = () => {}) {
       if (orig) { orig.verts = new Set(orig.verts); for (let i = 0; i < a.positions.length / 3; i++) orig.verts.add(merged.offset + i); }   // same texture cell as the pants
       else entries.push(...shiftEntries(b.entries, merged.offset));
       info.push('waist gap filler' + (orig ? ' (pants fabric, follows the pants texture)' : b.matched ? ' (pants fabric)' : myFiller.color ? ' (' + myFiller.color + ')' : ''));
-    }
+    } catch (e) { left('waist gap filler', e); }
     if (!geo) { add(part.sf, part.obj, writeMesh(part.mesh, hiddenGeo())); continue; }
+    if (geo.positions.length / 3 > HEAVY) await breath();
     // pack textures first: it rewrites geo.uvs into the atlas
     const atlas = entries.length && texT ? packAtlas(entries, geo.uvs) : null;
     add(part.sf, part.obj, writeMesh(part.mesh, geo));
+    if (geo.positions.length / 3 > HEAVY) await breath();
     let smr = part.smrObj ? smrWithBigBounds(part) : null;
     // own copy of material + texture: the game's original textures stay exactly as they were
     if (atlas && smr) smr = cloneLook(part, look, canvasToMips(atlas), smr);
@@ -2090,8 +2922,11 @@ async function applyRecipe(webBytes, recipe, getFile, log = () => {}) {
     if (smr) add(part.sf, part.smrObj, smr);
     report.push(pid + ': ' + info.join('; ') + (atlas ? ', own texture (copy of "' + texT.name + '")' : texT ? '' : ', no texture found'));
   }
-  if (recipe.sky && recipe.sky.source === 'image' && recipe.sky.image) { log('Putting up your sky…'); await applySky(A, add, report, recipe.sky, getFile); }
-  hudMasks(A, add, report, true);   // always: the live switches start switched on, so nothing changes until the page uses one
+  if (recipe.sky && recipe.sky.source === 'image' && recipe.sky.image) { log('Putting up your sky…'); try { await whole(put => applySky(A, put, report, recipe.sky, getFile)); } catch (e) { left('the sky', e); } }
+  modelsHealth('parts', missing.length > 1 && missing.length === ids.size);   // (one that's missing is just left off)
+  const had = A.sfs.map(sf => sf.adds.slice()), hudDone = new Set();
+  try { hudMasks(A, (sf, o, b) => { hudDone.add(sf); add(sf, o, b); }, report, true); }   // always: the live switches start switched on, so nothing changes until the page uses one
+  catch (e) { console.warn('[ReSauce] game screen switches', e); report.push('hud: not available in this game version (' + e.message + ')'); A.sfs.forEach((sf, i) => { if (sf.adds.length > had[i].length && !hudDone.has(sf)) sf.adds = had[i]; }); }   // (take a half-made one back out)
   if (recipe.hud) {
     for (const sf of A.sfs) { if (!/^level\d+$/.test(sf.name || '')) continue;
       for (const g of gameObjectsOf(sf)) { const k = Object.keys(HUD_SCALE).find(k => recipe.hud[k] === false && HUD_SCALE[k].test(g.name)); if (!k) continue;
@@ -2100,13 +2935,19 @@ async function applyRecipe(webBytes, recipe, getFile, log = () => {}) {
         for (let a = 0; a < 3; a++) dv.setFloat32(40 + a * 4, 0, sf.le);   // m_LocalScale = 0: not drawn, not clickable
         add(sf, to, b); report.push('hud: ' + k + ' button hidden (' + g.name + ')'); } }
   }
-  if (!repl.size) return { bytes: webBytes, report, plans };
+  if (problems.length) { log('Left off: ' + problems.join(', ')); await new Promise(r => setTimeout(r, 3500)); }   // (long enough to read)
+  if (!repl.size) return { bytes: webBytes, report, plans, problems };
   log('Rebuilding game data…');
   for (const sf of A.sfs) if (sf.adds.length && !repl.has(sf)) repl.set(sf, new Map());
-  for (const [sf, map] of repl) sf.node.data = writeSF(sf, map);
+  await breath();
+  for (const [sf, map] of repl) { sf.node.data = writeSF(sf, map); await breath(); }
   const newBundle = writeBundle(A.bundle);
   const files = A.files.map(f => f.name === 'data.unity3d' ? { name: f.name, data: newBundle } : f);
-  return { bytes: writeWebData(files), report, plans };
+  await breath(); const bytes = writeWebData(files); await breath();
+  // (thrown, not returned: whoever asked then loads the normal game and doesn't keep this one)
+  try { checkBuild(bytes, files, A.bundle, repl); } catch (e) { modelsHealth('build', true); console.warn('[ReSauce] the finished game data doesn\'t hold up', e); throw new Error('the changes didn\'t fit into the game\'s files (' + e.message + ')'); }
+  modelsHealth('build', false);
+  return { bytes, report, plans, problems };
 }
 
 /* =========================================================== template export (GLB) */
@@ -2175,8 +3016,9 @@ async function buildTemplate(A, partIds) {
 
 const FEATURES = { gameplay: false };   // ReSauce: no gameplay / physics changes
 window.SSModCore = {
-  analyze, applyRecipe, FEATURES, SKY_DEFAULT, skySampler, skiStock, shapeSki, partTexture, texToCanvas, buildSlotGeo, addHood, stripHoodDown, adjustLength, LENGTH_FROM, buildAccGeo, buildFillerGeo, HUD_ITEMS, gameObjectsOf, HEADWEAR, adjustSleeves, packAtlas, applyXf, xfPivot, xfRotation, eulerFromR, isIdentityXf, boneIndexFor, loadModel, prepareSlot, prepareAccessory, accessoryHost, riderFrame, buildTemplate, decodeMesh, decodeTex, guessTexture, riderParts, targetFrame,
+  slotFor, TWIN, transferWeights, importReport, BIG, triangles, trianglesOf, clip,
+  analyze, applyRecipe, FEATURES, SKY_DEFAULT, skySampler, skiStock, shapeSki, partTexture, texToCanvas, buildSlotGeo, addHood, stripHoodDown, adjustLength, LENGTH_FROM, buildAccGeo, buildFillerGeo, HUD_ITEMS, gameObjectsOf, HEADWEAR, adjustSleeves, packAtlas, applyXf, pairPivots, mirrorR, xfPivot, xfRotation, eulerFromR, isIdentityXf, boneIndexFor, loadModel, prepareSlot, prepareAccessory, accessoryHost, riderFrame, buildTemplate, decodeMesh, decodeTex, guessTexture, riderParts, targetFrame,
   MODEL_EXT, IMAGE_EXT,
-  _internals: { readMaterial, partMaterials, readWebData, writeWebData, readBundle, writeBundle, readSF, writeSF, readMesh, writeMesh, readTex, writeTex, mapJointName, M, V, R3 },
+  _internals: { readMaterial, partMaterials, readWebData, writeWebData, readBundle, writeBundle, readSF, writeSF, readMesh, writeMesh, readTex, writeTex, checkBuild, findClip, mapJointName, M, V, R3 },
 };
-})();
+})(window);
